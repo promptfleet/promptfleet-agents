@@ -10,9 +10,9 @@ use std::sync::OnceLock;
 type ToolFuture = dyn core::future::Future<Output = Result<serde_json::Value, String>>;
 #[cfg(not(target_arch = "wasm32"))]
 type ToolFuture = dyn core::future::Future<Output = Result<serde_json::Value, String>> + Send;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "llm-engine", target_arch = "wasm32"))]
 type ToolGateFuture = dyn core::future::Future<Output = Result<ToolGateOutcome, String>>;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "llm-engine", not(target_arch = "wasm32")))]
 type ToolGateFuture = dyn core::future::Future<Output = Result<ToolGateOutcome, String>> + Send;
 
 #[cfg(feature = "agent-observability")]

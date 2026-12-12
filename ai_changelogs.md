@@ -1,5 +1,23 @@
 # AI Changelogs
 
+## 2026-12-12 — SDK delegation tests and tool gate feature boundaries
+
+### Summary
+
+The delegation test executor now fails explicitly if asked to run a frontend
+tool. Both variants of the gate future require the same engine feature as
+their output type, restoring builds without the engine.
+
+### Files modified
+
+- `crates/agent_sdk/tests/sub_agent_delegation.rs`
+- `crates/agent_sdk/src/agent/tools.rs`
+
+### Tests
+
+- `cargo test --locked --no-fail-fast -p pf_agent_sdk --features llm-engine,context-window,structured-io,interactive-tools,mcp-client,sub-agents,agui-stream,test-support --lib --tests` passed all 302 tests, including all 12 delegation tests.
+- `cargo check --locked -p pf_agent_sdk` passed on native and with `--target wasm32-wasip1`.
+
 ## 2026-07-19 — A2A streaming server observability lifecycle
 
 ### Summary

@@ -42,6 +42,7 @@ async fn run_tool(
     let result = match &spec.executor {
         ToolExecutor::WithContext(f) => f(args, ctx).await,
         ToolExecutor::Simple(f) => f(args).await,
+        ToolExecutor::Frontend => panic!("delegation test cannot dispatch a frontend tool"),
     };
 
     let captured = events.lock().unwrap().clone();

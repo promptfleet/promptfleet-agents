@@ -70,6 +70,7 @@ pub trait LlmTurnInvoker: Send + Sync {
         &self,
         request: llm_client::LlmRequest,
         deferred_calls: &std::collections::HashSet<String>,
+        evidence: super::InvocationProbe,
     ) -> TurnFuture;
 }
 
@@ -84,6 +85,8 @@ pub trait LlmTurnInvoker: Send + Sync {
 /// [`LlmPolicy`](crate::agent::llm_invoker::LlmPolicy).
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Host-defined upper bounds and private receipt delivery, per execution.
+    pub model_budget: Option<super::ModelBudget>,
     /// Maximum LLM turns before the loop stops. `None` = unlimited (the default).
     pub max_turns: Option<usize>,
     /// Maximum total tool calls across all turns. `None` = unlimited.
@@ -101,6 +104,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            model_budget: None,
             max_turns: None,
             max_tool_calls: None,
             wall_clock_timeout_ms: None,
@@ -120,7 +124,9 @@ pub struct EngineResult {
     /// The final accumulated text from the assistant. `None` if the model
     /// produced no text (e.g. only tool calls before hitting a limit).
     pub text: Option<String>,
-    /// Token usage statistics from the last LLM turn (if reported).
+    /// Per-invocation evidence, including missing receipts.
+    pub invocations: super::InvocationLog,
+    /// Sum over all turns, absent if any total is unresolved or overflows.
     pub usage: Option<llm_client::Usage>,
     /// Number of LLM turns executed.
     pub turns_used: u32,
@@ -148,6 +154,8 @@ pub enum EngineError {
     InvalidInteraction,
     /// The LLM provider returned an error or the stream failed.
     LlmFailed(String),
+    /// The host could not reserve an upper bound before provider dispatch.
+    BudgetLimit,
     /// The turn limit was reached without a final text response.
     TurnLimit { turns: u32 },
     /// The tool-call limit was reached.
@@ -167,6 +175,7 @@ impl std::fmt::Display for EngineError {
             Self::ToolDenied { name, reason } => write!(f, "Tool {name} denied: {reason}"),
             Self::InvalidInteraction => write!(f, "Invalid interaction request"),
             Self::LlmFailed(msg) => write!(f, "LLM request failed: {}", msg),
+            Self::BudgetLimit => write!(f, "Model budget exhausted or upper bound unavailable"),
             Self::TurnLimit { turns } => write!(f, "Turn limit reached ({})", turns),
             Self::ToolCallLimit { count } => write!(f, "Tool call limit reached ({})", count),
             Self::Timeout { elapsed_ms } => write!(f, "Timeout after {}ms", elapsed_ms),
@@ -353,6 +362,7 @@ impl ToolEngine {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct ToolEngineBuilder {
+    model_budget: Option<super::ModelBudget>,
     llm: Option<Arc<dyn LlmStreamInvoker>>,
     model: Option<String>,
     tools: Option<ToolRegistry>,
@@ -377,6 +387,11 @@ impl ToolEngineBuilder {
 
     pub fn tools(mut self, tools: ToolRegistry) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    pub fn model_budget(mut self, budget: super::ModelBudget) -> Self {
+        self.model_budget = Some(budget);
         self
     }
 
@@ -410,6 +425,7 @@ impl ToolEngineBuilder {
         let model = self.model.ok_or("ToolEngineBuilder: `model` is required")?;
 
         let config = EngineConfig {
+            model_budget: self.model_budget,
             max_turns: self.max_turns,
             max_tool_calls: self.max_tool_calls,
             wall_clock_timeout_ms: self.wall_clock_timeout_ms,

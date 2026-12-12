@@ -201,6 +201,10 @@ pub struct ToolSchema {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmRequest {
+    /// Host correlation for one logical dispatch. This field is never accepted
+    /// from a wire request or serialized into a provider payload.
+    #[serde(skip)]
+    pub invocation_id: Option<String>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]

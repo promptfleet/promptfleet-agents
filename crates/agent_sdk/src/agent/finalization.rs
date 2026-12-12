@@ -4,7 +4,8 @@
 //! runtime responses and can force a follow-up finalization turn when the
 //! model needs to produce structured output.
 
-use super::llm_invoker::{LlmInvoker, LlmPolicy};
+use super::llm_invoker::{LlmPolicy, LlmRequestDefaults};
+use super::engine::{LlmTurnInvoker, core_loop};
 use crate::agent::tools::ToolRegistry;
 use crate::agent::{MessageContext, TaskContext};
 use crate::agent::{Response, RuntimeArtifact, RuntimeResponse, TaskOpts};
@@ -13,7 +14,6 @@ use crate::runtime_vars::CheckpointMode;
 use crate::structured::StructuredOutputContract;
 use agent_core::{ContentPart, TaskPhase};
 use log::debug;
-use std::sync::Arc;
 
 /// Map a sentinel-task label to the runtime task phase.
 pub(super) fn map_task_phase(state: &str) -> Option<TaskPhase> {
@@ -228,13 +228,19 @@ pub(super) fn build_response_from_finalization_args(
 
 /// Run a single finalization-tool-only LLM turn and extract the arguments.
 pub(super) async fn run_finalization_turn(
-    llm: Arc<dyn LlmInvoker>,
+    execution: &mut core_loop::Execution,
+    invoker: &dyn LlmTurnInvoker,
+    defaults: Option<&LlmRequestDefaults>,
     model: &str,
     tools: &ToolRegistry,
     mut messages: Vec<llm_client::ChatMessage>,
     post_mortem: &str,
     structured_output_contract: Option<&StructuredOutputContract>,
 ) -> Result<serde_json::Value, String> {
+    if execution.tool_limit_reached() {
+        return Err("checkpoint exceeds tool limit".into());
+    }
+    let spec = tools.get("checkpoint_task").ok_or("no checkpoint tool")?;
     let structured_instruction = structured_output_contract
         .map(|contract| {
             format!(
@@ -262,7 +268,7 @@ pub(super) async fn run_finalization_turn(
         "parallel_tool_calls".to_string(),
         serde_json::Value::Bool(false),
     );
-    let request = llm_client::LlmRequest {
+    let mut request = llm_client::LlmRequest {
         model: model.to_string(),
         messages,
         tools: Some(tool_schemas),
@@ -270,19 +276,21 @@ pub(super) async fn run_finalization_turn(
         extensions: Some(parallel_ext),
         ..Default::default()
     };
-    let raw = llm
-        .request(request)
-        .await
-        .map_err(|e| format!("LLM request failed in finalization turn: {}", e))?;
-    let tool_calls = raw
-        .choices
-        .first()
-        .and_then(|c| c.message.tool_calls.as_ref())
-        .into_iter()
-        .flat_map(|t| t.iter());
-    for tc in tool_calls {
-        if tc.name == "checkpoint_task" {
-            return Ok(tc.arguments.clone());
+    if let Some(defaults) = defaults {
+        core_loop::apply_request_defaults(&mut request, defaults);
+    }
+    let result = execution.invoke(invoker, request, &tools.deferred_calls(), &|_| {})
+        .await.map_err(|e| e.to_string())?;
+    if let [call] = result.tool_calls.as_slice() {
+        if call.name == "checkpoint_task" {
+            let args = serde_json::from_str(&call.arguments_raw).map_err(|_| "invalid checkpoint")?;
+            let context = crate::agent::tool_context::ToolContext::with_headers(
+                std::sync::Arc::new(|_| {}), execution.control.flag(), Default::default(),
+            );
+            let checked = execution.control.wait(tools.prepare(spec, args, context), false)
+                .await.map_err(|e| e.to_string())??;
+            execution.tool_calls += 1;
+            return Ok(checked.arguments().clone());
         }
     }
     Err("checkpoint_task was not called".to_string())

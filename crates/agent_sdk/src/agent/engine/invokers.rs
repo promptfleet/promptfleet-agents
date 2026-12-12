@@ -58,6 +58,7 @@ impl LlmTurnInvoker for RequestResponseTurnInvoker {
         &self,
         request: LlmRequest,
         _deferred_calls: &std::collections::HashSet<String>,
+        evidence: super::InvocationProbe,
     ) -> TurnFuture {
         let inner = self.inner.clone();
         #[cfg(feature = "agent-observability")]
@@ -103,6 +104,10 @@ impl LlmTurnInvoker for RequestResponseTurnInvoker {
                     return Err(err);
                 }
             };
+            evidence.response(raw.id.clone(), raw.model.clone());
+            if let Some(usage) = &raw.usage {
+                evidence.report(usage);
+            }
             let turn = llm_response_to_turn_result(raw);
 
             #[cfg(feature = "agent-observability")]
@@ -238,6 +243,7 @@ impl LlmTurnInvoker for StreamingTurnInvoker {
         &self,
         request: LlmRequest,
         deferred_calls: &std::collections::HashSet<String>,
+        evidence: super::InvocationProbe,
     ) -> TurnFuture {
         let deferred_calls = deferred_calls.clone();
         use futures::StreamExt;
@@ -296,9 +302,8 @@ impl LlmTurnInvoker for StreamingTurnInvoker {
 
             while let Some(event_result) = event_stream.next().await {
                 match event_result {
-                    Ok(llm_client::StreamEvent::StreamStart { .. }) => {
-                        // Metadata-only; response_id/model are not forwarded
-                        // because the core loop doesn't track them.
+                    Ok(llm_client::StreamEvent::StreamStart { id, model }) => {
+                        evidence.response(id, model);
                     }
 
                     Ok(llm_client::StreamEvent::ContentDelta { delta }) => {
@@ -379,8 +384,13 @@ impl LlmTurnInvoker for StreamingTurnInvoker {
                             });
                             reasoning_active = false;
                         }
-                        finish_reason = fr;
-                        usage = u;
+                        if fr.is_some() {
+                            finish_reason = fr;
+                        }
+                        if let Some(receipt) = u {
+                            evidence.report(&receipt);
+                            usage = Some(receipt);
+                        }
                     }
 
                     Ok(llm_client::StreamEvent::Error { message }) => {

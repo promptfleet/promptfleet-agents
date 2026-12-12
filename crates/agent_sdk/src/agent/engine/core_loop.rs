@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::control::RunControl;
+use super::{InvocationLog, InvocationOutcome, InvocationProbe};
 use super::types::{EngineConfig, EngineError, EngineResult, LlmTurnInvoker};
 
 // =========================================================================
@@ -47,44 +48,118 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
     cancel_flag: Option<Arc<AtomicBool>>,
     request_headers: Option<Arc<HashMap<String, String>>>,
 ) -> Result<EngineResult, EngineError> {
-    let start_time = std::time::Instant::now();
-    let mut turns: u32 = 0;
-    let mut total_tool_calls: usize = 0;
-    let mut last_usage: Option<llm_client::Usage> = None;
+    let mut execution = Execution::new(config, cancel_flag);
+    run(invoker, model, tools, config, messages, on_event, event_sink, &mut execution, request_headers)
+        .await
+        .inspect_err(|err| on_event(AgentTraceEvent::Failed { message: err.to_string() }))
+}
+
+/// Own the limits and evidence for a complete execution, including a forced
+/// checkpoint request made by a protocol adapter.
+pub(crate) struct Execution {
+    pub(crate) control: RunControl,
+    budget: Option<super::ModelBudget>,
+    invocations: InvocationLog,
+    turns: u32,
+    max_turns: Option<usize>,
+    pub(crate) tool_calls: usize,
+    max_tool_calls: Option<usize>,
+}
+
+impl Execution {
+    pub(crate) fn new(config: &EngineConfig, cancel_flag: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            control: RunControl::new(cancel_flag, config.wall_clock_timeout_ms),
+            budget: config.model_budget.clone(),
+            invocations: InvocationLog::default(),
+            turns: 0,
+            max_turns: config.max_turns,
+            tool_calls: 0,
+            max_tool_calls: config.max_tool_calls,
+        }
+    }
+
+    pub(crate) fn tool_limit_reached(&self) -> bool {
+        self.max_tool_calls.is_some_and(|max| self.tool_calls >= max)
+    }
+
+    pub(crate) async fn invoke(
+        &mut self,
+        invoker: &dyn LlmTurnInvoker,
+        mut request: LlmRequest,
+        deferred: &std::collections::HashSet<String>,
+        on_event: &impl Fn(AgentTraceEvent),
+    ) -> Result<super::TurnResult, EngineError> {
+        self.control.check()?;
+        let turns = self.turns.checked_add(1).ok_or(EngineError::TurnLimit { turns: self.turns })?;
+        if self.max_turns.is_some_and(|max| turns as usize > max) {
+            return Err(EngineError::TurnLimit { turns });
+        }
+        self.turns = turns;
+        let invocation_id = uuid::Uuid::new_v4().to_string();
+        request.invocation_id = Some(invocation_id.clone());
+        if let Some(budget) = &mut self.budget {
+            budget.reserve(&request)?;
+        }
+
+        // ── Emit TurnStarted ────────────────────────────────────────
+        on_event(AgentTraceEvent::TurnStarted {
+            turn: turns,
+            response_id: None,
+            model: Some(request.model.clone()),
+        });
+
+        // ── Invoke LLM turn ─────────────────────────────────────────
+        self.control.check()?;
+        let requested_model = request.model.clone();
+        let evidence = InvocationProbe::default();
+        let invocation = invoker.invoke_turn(request, deferred, evidence.clone());
+        let result = self.control.wait(invocation, false).await.and_then(|turn| turn);
+        let outcome = match &result {
+            Ok(turn) => {
+                if let Some(usage) = &turn.usage {
+                    evidence.report(usage);
+                }
+                InvocationOutcome::Returned
+            }
+            Err(EngineError::Cancelled) => InvocationOutcome::Cancelled,
+            Err(EngineError::Timeout { .. }) => InvocationOutcome::TimedOut,
+            Err(_) => InvocationOutcome::Failed,
+        };
+        let receipt = evidence.receipt(invocation_id, turns, requested_model, outcome);
+        if let Some(budget) = &self.budget {
+            budget.record(&receipt);
+        }
+        self.invocations.accept(receipt).map_err(|e| EngineError::StreamError(e.into()))?;
+        let turn_result = result?;
+        self.control.check()?;
+
+        Ok(turn_result)
+    }
+}
+
+pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
+    invoker: &dyn LlmTurnInvoker,
+    model: &str,
+    tools: &ToolRegistry,
+    config: &EngineConfig,
+    messages: &mut Vec<ChatMessage>,
+    on_event: &F,
+    event_sink: Option<Arc<dyn Fn(AgentTraceEvent) + Send + Sync>>,
+    execution: &mut Execution,
+    request_headers: Option<Arc<HashMap<String, String>>>,
+) -> Result<EngineResult, EngineError> {
     let mut accumulated_text = String::new();
 
-    let control = RunControl::new(cancel_flag);
     let context = ToolContext::with_headers(
         event_sink.unwrap_or_else(|| Arc::new(|_| {})),
-        control.flag(),
+        execution.control.flag(),
         request_headers.unwrap_or_default(),
     );
     let deferred = tools.deferred_calls();
 
     loop {
-        control.check()?;
-        turns += 1;
-
-        // ── Safety gates (checked before each LLM call) ─────────────
-        if let Some(max_turns) = config.max_turns {
-            if turns as usize > max_turns {
-                on_event(AgentTraceEvent::Failed {
-                    message: format!("Turn limit reached ({})", max_turns),
-                });
-                return Err(EngineError::TurnLimit { turns });
-            }
-        }
-        if let Some(timeout_ms) = config.wall_clock_timeout_ms {
-            let elapsed = start_time.elapsed().as_millis() as u64;
-            if elapsed >= timeout_ms {
-                on_event(AgentTraceEvent::Failed {
-                    message: format!("Timeout after {}ms", elapsed),
-                });
-                return Err(EngineError::Timeout {
-                    elapsed_ms: elapsed,
-                });
-            }
-        }
+        execution.control.check()?;
         // ── Build LLM request ───────────────────────────────────────
         let tool_schemas = build_tool_schemas(tools);
 
@@ -117,29 +192,10 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
             apply_request_defaults(&mut request, defaults);
         }
 
-        // ── Emit TurnStarted ────────────────────────────────────────
-        on_event(AgentTraceEvent::TurnStarted {
-            turn: turns,
-            response_id: None,
-            model: None,
-        });
-
-        // ── Invoke LLM turn ─────────────────────────────────────────
-        control.check()?;
-        let invocation = invoker.invoke_turn(request, &deferred);
-        let turn_result = match control.wait(invocation, false).await? {
-            Ok(r) => r,
-            Err(e) => {
-                on_event(AgentTraceEvent::Failed {
-                    message: e.to_string(),
-                });
-                return Err(e);
-            }
-        };
-
-        if let Some(u) = &turn_result.usage {
-            last_usage = Some(u.clone());
-        }
+        let turn_result = execution.invoke(invoker, request, &deferred, on_event).await?;
+        let turns = execution.turns;
+        let invocations = &execution.invocations;
+        let control = &execution.control;
 
         // ── Execute pending tool calls ──────────────────────────────
         if !turn_result.tool_calls.is_empty() {
@@ -164,16 +220,9 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
 
             for (position, tc) in turn_result.tool_calls.iter().enumerate() {
                 control.check()?;
-                if config
-                    .max_tool_calls
-                    .is_some_and(|max_tool_calls| total_tool_calls >= max_tool_calls)
-                {
-                    let max_tool_calls = config.max_tool_calls.expect("checked as present");
-                    on_event(AgentTraceEvent::Failed {
-                        message: format!("Tool call limit reached ({max_tool_calls})"),
-                    });
+                if execution.tool_limit_reached() {
                     return Err(EngineError::ToolCallLimit {
-                        count: total_tool_calls,
+                        count: execution.tool_calls,
                     });
                 }
 
@@ -196,7 +245,6 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                         Ok(call) => call,
                         Err(reason) => {
                             let err = EngineError::ToolDenied { name: tc.name.clone(), reason };
-                            on_event(AgentTraceEvent::Failed { message: err.to_string() });
                             return Err(err);
                         }
                     };
@@ -244,7 +292,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                         } else {
                             Some(accumulated_text.clone())
                         },
-                        usage: last_usage.clone(),
+                        usage: invocations.usage(),
                     });
                     return Ok(EngineResult {
                         text: if accumulated_text.is_empty() {
@@ -252,9 +300,10 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                         } else {
                             Some(accumulated_text)
                         },
-                        usage: last_usage,
+                        usage: invocations.usage(),
+                        invocations: invocations.clone(),
                         turns_used: turns,
-                        tool_calls_made: total_tool_calls + 1,
+                        tool_calls_made: execution.tool_calls + 1,
                         suspension: None,
                         stop_signal: Some(serde_json::json!({
                             "__client_tool_pending": true,
@@ -282,9 +331,6 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                             && request.continuation_id.as_deref().is_some_and(|id| !id.is_empty())
                     });
                     let Some(request) = request else {
-                        on_event(AgentTraceEvent::Failed {
-                            message: EngineError::InvalidInteraction.to_string(),
-                        });
                         return Err(EngineError::InvalidInteraction);
                     };
                     // Discard all other proposals in this response. A resume
@@ -321,13 +367,14 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                     control.check()?;
                     on_event(AgentTraceEvent::Suspended {
                         wait: wait.clone(),
-                        usage: last_usage.clone(),
+                        usage: invocations.usage(),
                     });
                     return Ok(EngineResult {
                         text: None,
-                        usage: last_usage,
+                        usage: invocations.usage(),
+                        invocations: invocations.clone(),
                         turns_used: turns,
-                        tool_calls_made: total_tool_calls + 1,
+                        tool_calls_made: execution.tool_calls + 1,
                         stop_signal: None,
                         suspension: Some(wait),
                     });
@@ -351,9 +398,10 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                                 } else {
                                     Some(accumulated_text)
                                 },
-                                usage: last_usage,
+                                usage: invocations.usage(),
+                                invocations: invocations.clone(),
                                 turns_used: turns,
-                                tool_calls_made: total_tool_calls + 1,
+                                tool_calls_made: execution.tool_calls + 1,
                                 suspension: None,
                                 stop_signal: Some(out.output),
                             });
@@ -390,7 +438,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                             });
                         }
 
-                        total_tool_calls += 1;
+                        execution.tool_calls += 1;
                     }
                     Err(err) => {
                         let parsed_error = serde_json::from_str::<serde_json::Value>(&err)
@@ -412,7 +460,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                         };
                         messages.push(error_result_msg);
 
-                        total_tool_calls += 1;
+                        execution.tool_calls += 1;
                     }
                 }
             }
@@ -439,7 +487,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
             } else {
                 Some(accumulated_text.clone())
             },
-            usage: last_usage.clone(),
+            usage: invocations.usage(),
         });
 
         return Ok(EngineResult {
@@ -448,9 +496,10 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
             } else {
                 Some(accumulated_text)
             },
-            usage: last_usage,
+            usage: invocations.usage(),
+            invocations: invocations.clone(),
             turns_used: turns,
-            tool_calls_made: total_tool_calls,
+            tool_calls_made: execution.tool_calls,
             suspension: None,
             stop_signal: None,
         });
@@ -614,9 +663,10 @@ fn merge_ext_maps(
     }
 }
 
-fn apply_request_defaults(request: &mut LlmRequest, defaults: &LlmRequestDefaults) {
+pub(crate) fn apply_request_defaults(request: &mut LlmRequest, defaults: &LlmRequestDefaults) {
     if let Some(ref model_cfg) = defaults.model_config {
         let prep_input = LlmRequest {
+            invocation_id: None,
             model: request.model.clone(),
             messages: vec![],
             tools: None,

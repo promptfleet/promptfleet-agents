@@ -1,5 +1,26 @@
 # AI Changelogs
 
+## 2026-12-12 — Carry bounded model calls and usage receipts through the engine
+
+### Summary
+
+- Added a host-only invocation ID to `LlmRequest`. It is skipped on input and output serialization. A provider adapter can correlate its own records without appending metadata to messages.
+- Added per-dispatch receipts and an idempotent invocation log. Completion and suspension report the checked aggregate across all turns. An absent, conflicting or overflowing total stays unresolved. Observations from a failed stream are retained.
+- Added a per-execution model allowance with a host-supplied upper bound. Native deadlines interrupt pending calls and tools. Forced checkpoint requests share the same execution limits and dispatch gate. No commercial rating occurs in the SDK.
+- Breaking changes affect the turn invoker, configuration and request struct literals. Configure a new model budget and private receipt sink for each bounded assignment.
+
+### Files modified
+
+- `crates/llm/llm_client/src/types.rs`
+- `crates/agent_sdk/src/agent/engine/{control,core_loop,invokers,meter,mod,tests,types}.rs`
+- `crates/agent_sdk/src/agent/{finalization,llm_invoker,llm_orchestrator}.rs`
+- `crates/agent_sdk/tests/invocation_receipts.rs`
+
+### Tests
+
+- 330 selected SDK tests and 135 model client library tests passed. Includes 25 + 50 tokens, replay and conflicting receipts, missing usage, interrupted inference, a late stream error, distinct retries and forced checkpoint limits.
+- Reduced native SDK build and WASI checks for the model client and both SDK configurations passed.
+
 ## 2026-12-12 — Scope each direct-stream transcript and memory lookup
 
 ### Summary

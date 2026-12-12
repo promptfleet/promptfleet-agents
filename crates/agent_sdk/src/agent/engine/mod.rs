@@ -35,6 +35,9 @@ pub(crate) mod invokers;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod types;
+mod meter;
+
+pub use meter::{InvocationLog, InvocationOutcome, InvocationProbe, InvocationReceipt, ModelBudget};
 
 #[cfg(test)]
 mod tests;

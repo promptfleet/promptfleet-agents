@@ -190,7 +190,9 @@ pub(crate) fn run_tools_loop_stream_with_skills_and_history_runtime(
     let trace_context = observability::get_current_context();
 
     let loop_future = async move {
-        let control = crate::agent::engine::control::RunControl::new(Some(cancel_flag_for_task.clone()));
+        let control = crate::agent::engine::control::RunControl::new(
+            Some(cancel_flag_for_task.clone()), policy.wall_clock_timeout_ms,
+        );
         let prepared_history = match task_ctx.as_ref() {
             Some(ctx) => {
                 let prepare = history_policy_runtime.prepare_turn(ctx, &msg_ctx, system_message.as_deref());
@@ -230,7 +232,8 @@ pub(crate) fn run_tools_loop_stream_with_skills_and_history_runtime(
             inject_system_supplement(&mut messages, summary);
         }
 
-        let config = policy_to_engine_config(&policy, request_defaults.as_ref());
+        let mut config = policy_to_engine_config(&policy, request_defaults.as_ref());
+        config.wall_clock_timeout_ms = control.remaining_ms();
 
         let on_event = |event: AgentTraceEvent| {
             let _ = tx.send(event);
@@ -618,6 +621,7 @@ pub(crate) fn policy_to_engine_config(
     request_defaults: Option<&LlmRequestDefaults>,
 ) -> crate::agent::engine::EngineConfig {
     crate::agent::engine::EngineConfig {
+        model_budget: policy.model_budget.clone(),
         max_turns: policy.max_turns,
         max_tool_calls: policy.max_tool_calls,
         wall_clock_timeout_ms: policy.wall_clock_timeout_ms,
@@ -683,12 +687,14 @@ pub(crate) async fn execute_runtime(
 ) -> SdkResult<RuntimeResponse> {
     use crate::agent::engine::{RequestResponseTurnInvoker, core_loop};
 
+    let config = policy_to_engine_config(policy, request_defaults);
+    let mut execution = core_loop::Execution::new(&config, None);
     let original_task_ctx = task_ctx.clone();
     let prepared_history = match task_ctx.as_ref() {
         Some(task_ctx) => Some(
-            history_policy_runtime
-                .prepare_turn(task_ctx, msg_ctx, system_message)
-                .await?,
+            execution.control.wait(
+                history_policy_runtime.prepare_turn(task_ctx, msg_ctx, system_message), false,
+            ).await.map_err(|e| crate::error::SdkError::invalid_input(e.to_string()))??,
         ),
         None => None,
     };
@@ -715,10 +721,9 @@ pub(crate) async fn execute_runtime(
         inject_system_supplement(&mut messages, summary);
     }
 
-    let config = policy_to_engine_config(policy, request_defaults);
     let invoker = RequestResponseTurnInvoker::new(llm.clone());
 
-    let result = core_loop::execute(
+    let result = core_loop::run(
         &invoker,
         model,
         tools,
@@ -726,7 +731,7 @@ pub(crate) async fn execute_runtime(
         &mut messages,
         &|_| {},
         None,
-        None,
+        &mut execution,
         None,
     )
     .await;
@@ -792,7 +797,9 @@ pub(crate) async fn execute_runtime(
                 // Policy requires structured finalization — force a checkpoint turn
                 let post = "Model returned text without calling checkpoint_task; produce a structured checkpoint_task response.";
                 if let Ok(args) = run_finalization_turn(
-                    llm.clone(),
+                    &mut execution,
+                    &invoker,
+                    request_defaults,
                     model,
                     tools,
                     messages,
@@ -862,11 +869,15 @@ pub(crate) async fn execute_runtime(
                 engine_err,
                 EngineError::ToolDenied { .. } | EngineError::Cancelled
                     | EngineError::InvalidInteraction | EngineError::Timeout { .. }
+                    | EngineError::TurnLimit { .. } | EngineError::ToolCallLimit { .. }
+                    | EngineError::BudgetLimit
             );
             if policy.finalize_required && may_finalize {
                 let post = format!("Stop reason: {}", reason);
                 match run_finalization_turn(
-                    llm.clone(),
+                    &mut execution,
+                    &invoker,
+                    request_defaults,
                     model,
                     tools,
                     messages,
@@ -1198,6 +1209,38 @@ mod adapter_compat_tests {
             1,
             "should not need fallback checkpoint turn"
         );
+    }
+
+    #[tokio::test]
+    async fn test_a2a_forced_checkpoint_obeys_remaining_model_and_tool_allowance() {
+        use crate::agent::engine::ModelBudget;
+        use std::num::NonZeroU64;
+
+        for (limit, tools, turns, expected_calls) in [
+            (2, 1, 2, 2), (1, 1, 2, 1), (2, 0, 2, 1), (2, 1, 1, 1),
+        ] {
+            let invoker = Arc::new(MockRequestInvoker::new(vec![
+                Ok(llm_response_from_chat_json(text_response("done"))),
+                Ok(llm_response_from_chat_json(checkpoint_tool_call_response(json!({
+                    "task_patch": {"state":"completed"}, "respond":{"kind":"task"}
+                })))),
+            ]));
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sink = count.clone();
+            let budget = ModelBudget::new(limit, |_| NonZeroU64::new(1)).with_receipts(move |_| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            let policy = LlmPolicy {
+                model_budget: Some(budget), max_turns: Some(turns), max_tool_calls: Some(tools),
+                ..Default::default()
+            };
+            crate::a2a::execute_a2a(
+                invoker.clone(), "scripted", &checkpoint_tools(), &policy,
+                &test_msg_ctx("q"), None, None, None, None, None,
+            ).await.unwrap();
+            assert_eq!(invoker.call_count(), expected_calls);
+            assert_eq!(count.load(Ordering::SeqCst), expected_calls);
+        }
     }
 
     #[tokio::test]

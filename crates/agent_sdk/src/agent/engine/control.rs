@@ -7,11 +7,22 @@ use super::EngineError;
 
 pub(crate) struct RunControl {
     flag: Arc<AtomicBool>,
+    start: std::time::Instant,
+    timeout_ms: Option<u64>,
 }
 
 impl RunControl {
-    pub fn new(flag: Option<Arc<AtomicBool>>) -> Self {
-        Self { flag: flag.unwrap_or_default() }
+    pub fn new(flag: Option<Arc<AtomicBool>>, timeout_ms: Option<u64>) -> Self {
+        Self { flag: flag.unwrap_or_default(), start: std::time::Instant::now(), timeout_ms }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn remaining_ms(&self) -> Option<u64> {
+        self.timeout_ms.map(|ms| ms.saturating_sub(self.elapsed_ms()))
     }
 
     pub fn flag(&self) -> Arc<AtomicBool> {
@@ -19,6 +30,10 @@ impl RunControl {
     }
 
     pub fn check(&self) -> Result<(), EngineError> {
+        if self.timeout_ms.is_some_and(|ms| self.elapsed_ms() >= ms) {
+            self.flag.store(true, Ordering::Release);
+            return Err(EngineError::Timeout { elapsed_ms: self.elapsed_ms() });
+        }
         if self.flag.load(Ordering::Acquire) {
             return Err(EngineError::Cancelled);
         }
@@ -39,17 +54,18 @@ impl RunControl {
             use std::time::Duration;
             tokio::pin!(future);
             loop {
+                let poll_ms = self.remaining_ms().unwrap_or(10).min(10);
                 tokio::select! {
                     biased;
-                    result = &mut future => break result,
-                    _ = async { tokio::time::sleep(Duration::from_millis(10)).await } => {
-                        if self.check().is_err() {
-                            if cooperative {
+                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {
+                        if let Err(error) = self.check() {
+                            if cooperative && matches!(error, EngineError::Cancelled) {
                                 let _ = tokio::time::timeout(Duration::from_millis(50), future).await;
                             }
-                            return Err(EngineError::Cancelled);
+                            return Err(error);
                         }
                     }
+                    result = &mut future => break result,
                 }
             }
         };

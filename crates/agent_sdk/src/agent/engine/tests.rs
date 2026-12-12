@@ -723,6 +723,7 @@ mod core_loop_tests {
             &self,
             request: LlmRequest,
             _deferred_calls: &std::collections::HashSet<String>,
+            _evidence: crate::agent::engine::InvocationProbe,
         ) -> TurnFuture {
             self.requests.lock().unwrap().push(request);
             let result = {

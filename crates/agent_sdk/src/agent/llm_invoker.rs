@@ -155,6 +155,8 @@ pub struct LlmRequestDefaults {
 /// Tool-loop limits, checkpoint behavior, and context-window policy for the LLM orchestrator.
 #[derive(Debug, Clone)]
 pub struct LlmPolicy {
+    /// Per-run upper bounds and private receipts for model calls.
+    pub model_budget: Option<super::engine::ModelBudget>,
     /// When true, require a finalization checkpoint turn when the model would otherwise stop.
     pub finalize_required: bool,
     /// Stop after this many consecutive tool failures; `None` disables.
@@ -186,6 +188,7 @@ pub struct LlmPolicy {
 impl Default for LlmPolicy {
     fn default() -> Self {
         Self {
+            model_budget: None,
             finalize_required: true,
             max_failed_tool_calls: None,
             max_turns: None,

@@ -234,6 +234,32 @@ pub enum AgentTraceEvent {
 #[cfg(not(target_arch = "wasm32"))]
 pub type AgentTraceStream = std::pin::Pin<Box<dyn futures::Stream<Item = AgentTraceEvent> + Send>>;
 
+/// Dropping an active SDK stream cancels its task. Exhausting it normally must
+/// not overwrite a caller's explicit Stop signal. A transport subscriber should
+/// read a separate worker-owned copy of events.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn owned_stream(
+    rx: tokio::sync::mpsc::UnboundedReceiver<AgentTraceEvent>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> AgentTraceStream {
+    struct Active {
+        rx: tokio::sync::mpsc::UnboundedReceiver<AgentTraceEvent>,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for Active {
+        fn drop(&mut self) {
+            if !self.rx.is_closed() {
+                self.flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    Box::pin(futures::stream::unfold(Active { rx, flag }, |mut active| async move {
+        active.rx.recv().await.map(|event| (event, active))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

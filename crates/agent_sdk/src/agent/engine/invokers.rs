@@ -54,7 +54,11 @@ impl RequestResponseTurnInvoker {
 }
 
 impl LlmTurnInvoker for RequestResponseTurnInvoker {
-    fn invoke_turn(&self, request: LlmRequest) -> TurnFuture {
+    fn invoke_turn(
+        &self,
+        request: LlmRequest,
+        _deferred_calls: &std::collections::HashSet<String>,
+    ) -> TurnFuture {
         let inner = self.inner.clone();
         #[cfg(feature = "agent-observability")]
         let obs = self.obs.clone();
@@ -230,7 +234,12 @@ impl StreamingTurnInvoker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LlmTurnInvoker for StreamingTurnInvoker {
-    fn invoke_turn(&self, request: LlmRequest) -> TurnFuture {
+    fn invoke_turn(
+        &self,
+        request: LlmRequest,
+        deferred_calls: &std::collections::HashSet<String>,
+    ) -> TurnFuture {
+        let deferred_calls = deferred_calls.clone();
         use futures::StreamExt;
 
         let inner = self.inner.clone();
@@ -322,12 +331,14 @@ impl LlmTurnInvoker for StreamingTurnInvoker {
                             });
                             reasoning_active = false;
                         }
-                        sink(AgentTraceEvent::ToolCallStarted {
-                            index,
-                            id: id.clone(),
-                            name: name.clone(),
-                            arguments: serde_json::Value::Null,
-                        });
+                        if !deferred_calls.contains(&name) {
+                            sink(AgentTraceEvent::ToolCallStarted {
+                                index,
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments: serde_json::Value::Null,
+                            });
+                        }
                         pending.push(ToolCallAccumulator {
                             index,
                             id,
@@ -347,11 +358,13 @@ impl LlmTurnInvoker for StreamingTurnInvoker {
                             reasoning_active = false;
                         }
                         if let Some(acc) = pending.iter_mut().find(|a| a.index == index) {
-                            sink(AgentTraceEvent::ToolCallArgsDelta {
-                                index,
-                                id: acc.id.clone(),
-                                delta: arguments_delta.clone(),
-                            });
+                            if !deferred_calls.contains(&acc.name) {
+                                sink(AgentTraceEvent::ToolCallArgsDelta {
+                                    index,
+                                    id: acc.id.clone(),
+                                    delta: arguments_delta.clone(),
+                                });
+                            }
                             acc.arguments_buf.push_str(&arguments_delta);
                         }
                     }
@@ -419,14 +432,16 @@ impl LlmTurnInvoker for StreamingTurnInvoker {
             let tool_calls: Vec<ToolCallInfo> = pending
                 .into_iter()
                 .map(|tc| {
-                    let arguments = serde_json::from_str::<serde_json::Value>(&tc.arguments_buf)
-                        .unwrap_or_else(|_| serde_json::json!({ "_raw": tc.arguments_buf }));
-                    sink(AgentTraceEvent::ToolCallArgsCompleted {
-                        index: tc.index,
-                        id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        arguments,
-                    });
+                    if !deferred_calls.contains(&tc.name) {
+                        let arguments = serde_json::from_str::<serde_json::Value>(&tc.arguments_buf)
+                            .unwrap_or_else(|_| serde_json::json!({ "_raw": tc.arguments_buf }));
+                        sink(AgentTraceEvent::ToolCallArgsCompleted {
+                            index: tc.index,
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments,
+                        });
+                    }
                     ToolCallInfo {
                         index: tc.index,
                         id: tc.id,

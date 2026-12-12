@@ -30,7 +30,7 @@ use agent_core::{ContentPart, TaskPhase};
 use base64::Engine as _;
 use log::debug;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 // All utility helpers (apply_request_defaults, build_tools_json, context-window
 // management) now live in engine::core_loop — the single source of truth.
@@ -258,17 +258,7 @@ pub(crate) fn run_tools_loop_stream_with_skills_and_history_runtime(
     #[cfg(not(feature = "agent-observability"))]
     tokio::spawn(loop_future);
 
-    struct CancelOnDrop(Arc<AtomicBool>);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    Box::pin(futures::stream::unfold(
-        (rx, CancelOnDrop(cancel_flag)),
-        |(mut rx, guard)| async move { rx.recv().await.map(|item| (item, (rx, guard))) },
-    ))
+    crate::agent::trace::owned_stream(rx, cancel_flag)
 }
 
 /// **Protocol-agnostic entry point** for the streaming tools loop.

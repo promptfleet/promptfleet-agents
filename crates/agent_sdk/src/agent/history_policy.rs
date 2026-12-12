@@ -23,7 +23,8 @@ pub(crate) struct ContinuationUpdate {
     pub payload: Value,
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub(crate) trait HistoryPolicyRuntime: Send + Sync {
     async fn prepare_turn(
         &self,
@@ -45,7 +46,8 @@ pub(crate) trait HistoryPolicyRuntime: Send + Sync {
 
 pub(crate) struct PassThroughHistoryPolicyRuntime;
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl HistoryPolicyRuntime for PassThroughHistoryPolicyRuntime {
     async fn prepare_turn(
         &self,
@@ -147,7 +149,8 @@ impl ContextWindowHistoryPolicyRuntime {
 }
 
 #[cfg(feature = "context-window")]
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl HistoryPolicyRuntime for ContextWindowHistoryPolicyRuntime {
     async fn prepare_turn(
         &self,

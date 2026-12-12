@@ -525,11 +525,7 @@ impl Agent {
         })?;
 
         let mut tools = runtime.tools.clone();
-        for tool in additional_tools.list() {
-            tools
-                .try_register((*tool).clone())
-                .map_err(SdkError::configuration)?;
-        }
+        tools.merge(additional_tools).map_err(SdkError::configuration)?;
 
         Ok(
             super::llm_orchestrator::run_tools_loop_agnostic_with_cancel_and_history_runtime(

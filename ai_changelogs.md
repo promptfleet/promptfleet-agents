@@ -1,5 +1,31 @@
 # AI Changelogs
 
+## 2026-12-12 — Policy composition and cancellation at tool dispatch
+
+### Summary
+
+The stream checks every registered tool against the full runtime and request
+policies. Registry merge rejects collisions atomically and returns a Result.
+The first gate can normalize arguments. Subsequent gates must authorize that
+same payload. Turn invokers now receive the tool names whose events must wait
+for authorization, including client-executed tools. A rejected gate terminates
+the turn. Stop propagates during model calls, policy checks and tool execution.
+Completing a stream normally leaves the caller's flag unchanged.
+
+### Files modified
+
+- `crates/agent_sdk/src/agent/{tools,tool_context,core,trace,llm_orchestrator}.rs`
+- `crates/agent_sdk/src/agent/engine/{control,core_loop,invokers,mod,tests,types}.rs`
+- `crates/agent_sdk/src/agent/history_policy.rs` aligns the WASI async policy with the local memory futures.
+- `crates/agent_sdk/tests/dispatch_policy.rs`
+
+### Tests
+
+- The initial dispatch suite reproduced six failures. All ten dispatch cases now pass.
+- `cargo test --locked --no-fail-fast -p pf_agent_sdk --features llm-engine,context-window,structured-io,interactive-tools,mcp-client,sub-agents,agui-stream,test-support --lib --tests` passed 312 tests.
+- `cargo check --locked --target wasm32-wasip1 -p pf_agent_sdk` passed with defaults and with `--no-default-features --features llm-engine,context-window,structured-io,interactive-tools,agent-observability`.
+- SDK Clippy completed with existing warnings.
+
 ## 2026-12-12 — SDK delegation tests and tool gate feature boundaries
 
 ### Summary

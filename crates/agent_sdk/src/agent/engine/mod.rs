@@ -29,6 +29,7 @@
 //! - **Compatibility adapter**: `execute_a2a` — runtime execution plus protocol wrapping
 //! - **Studio runtime**: protocol-agnostic `run_tools_loop_agnostic`
 
+mod control;
 pub(crate) mod core_loop;
 pub(crate) mod invokers;
 #[cfg(feature = "test-support")]

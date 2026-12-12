@@ -719,7 +719,11 @@ mod core_loop_tests {
     }
 
     impl LlmTurnInvoker for MockTurnInvoker {
-        fn invoke_turn(&self, request: LlmRequest) -> TurnFuture {
+        fn invoke_turn(
+            &self,
+            request: LlmRequest,
+            _deferred_calls: &std::collections::HashSet<String>,
+        ) -> TurnFuture {
             self.requests.lock().unwrap().push(request);
             let result = {
                 let mut guard = self.turns.lock().unwrap();

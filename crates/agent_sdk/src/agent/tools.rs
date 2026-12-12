@@ -144,7 +144,7 @@ impl std::fmt::Debug for ToolSpec {
 pub struct ToolRegistry {
     tools: HashMap<String, ToolSpec>,
     #[cfg(feature = "llm-engine")]
-    gate: Option<Arc<dyn ToolExecutionGate>>,
+    gates: Vec<Arc<dyn ToolExecutionGate>>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
@@ -152,7 +152,7 @@ impl std::fmt::Debug for ToolRegistry {
         let mut debug = f.debug_struct("ToolRegistry");
         debug.field("tools", &self.tools);
         #[cfg(feature = "llm-engine")]
-        debug.field("has_gate", &self.gate.is_some());
+        debug.field("gate_count", &self.gates.len());
         debug.finish()
     }
 }
@@ -162,19 +162,19 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             #[cfg(feature = "llm-engine")]
-            gate: None,
+            gates: Vec::new(),
         }
     }
 
     #[cfg(feature = "llm-engine")]
     pub fn with_execution_gate(mut self, gate: Arc<dyn ToolExecutionGate>) -> Self {
-        self.gate = Some(gate);
+        self.set_execution_gate(gate);
         self
     }
 
     #[cfg(feature = "llm-engine")]
     pub fn set_execution_gate(&mut self, gate: Arc<dyn ToolExecutionGate>) {
-        self.gate = Some(gate);
+        self.gates = vec![gate];
     }
 
     pub fn register(&mut self, tool: ToolSpec) {
@@ -198,12 +198,20 @@ impl ToolRegistry {
         self.tools.values().collect()
     }
 
-    /// Merge another registry into this one.
-    /// Later registrations overwrite earlier ones with the same name.
-    pub fn merge(&mut self, other: ToolRegistry) {
-        for (name, spec) in other.tools {
-            self.tools.insert(name, spec);
+    /// Atomically combine tool sets and apply both registries' policies to every call.
+    /// No request may replace an existing executor or silently discard a restriction.
+    pub fn merge(&mut self, other: ToolRegistry) -> Result<(), String> {
+        if let Some(name) = other.tools.keys().find(|name| self.tools.contains_key(*name)) {
+            return Err(format!("Tool name collision: {name}"));
         }
+        self.tools.extend(other.tools);
+        #[cfg(feature = "llm-engine")]
+        for gate in other.gates {
+            if !self.gates.iter().any(|existing| Arc::ptr_eq(existing, &gate)) {
+                self.gates.push(gate);
+            }
+        }
+        Ok(())
     }
 
     /// Number of registered tools.
@@ -216,7 +224,7 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
-    /// Execute a tool by name (serial MVP)
+    /// Execute a tool without a supplied context.
     pub async fn execute(
         &self,
         name: &str,
@@ -224,11 +232,12 @@ impl ToolRegistry {
     ) -> Result<ToolExecutionResult, String> {
         #[cfg(feature = "llm-engine")]
         {
-            self.execute_inner(name, args, None).await
+            self.execute_with_context(name, args, None).await
         }
         #[cfg(not(feature = "llm-engine"))]
         {
-            self.execute_inner(name, args).await
+            let tool = self.get(name).ok_or_else(|| format!("Unknown tool: {name}"))?;
+            PreparedTool { tool, args }.execute().await
         }
     }
 
@@ -239,51 +248,85 @@ impl ToolRegistry {
         args: serde_json::Value,
         ctx: Option<ToolContext>,
     ) -> Result<ToolExecutionResult, String> {
-        self.execute_inner(name, args, ctx).await
+        let tool = self.get(name).ok_or_else(|| format!("Unknown tool: {name}"))?;
+        self.prepare(tool, args, ctx.unwrap_or_default()).await?.execute().await
     }
 
-    async fn execute_inner(
+    /// Publishing an AG-UI call can execute it on the client. Hold its arguments
+    /// and any governed tool's arguments until the dispatch check has passed.
+    #[cfg(feature = "llm-engine")]
+    pub(super) fn deferred_calls(&self) -> std::collections::HashSet<String> {
+        self.tools.values()
+            .filter(|tool| !self.gates.is_empty() || tool.kind == ToolKind::Frontend)
+            .map(|tool| tool.name.clone())
+            .collect()
+    }
+
+    #[cfg(feature = "llm-engine")]
+    pub(super) async fn prepare<'a>(
         &self,
-        name: &str,
-        args: serde_json::Value,
-        #[cfg(feature = "llm-engine")] ctx: Option<ToolContext>,
-    ) -> Result<ToolExecutionResult, String> {
+        tool: &'a ToolSpec,
+        mut args: serde_json::Value,
+        context: ToolContext,
+    ) -> Result<PreparedTool<'a>, String> {
+        let deny = |reason: &str| serde_json::json!({
+            "error": "governance_denied", "reason": reason, "tool": tool.name,
+        }).to_string();
+        if (tool.kind == ToolKind::Frontend) != matches!(tool.executor, ToolExecutor::Frontend) {
+            return Err(deny("Inconsistent frontend tool declaration"));
+        }
+        for (index, gate) in self.gates.iter().enumerate() {
+            if context.is_cancelled() {
+                return Err("Execution cancelled".into());
+            }
+            // The first policy may normalize the requested payload. A later
+            // policy cannot substitute a payload the first one never approved.
+            let prior = (index > 0).then(|| args.clone());
+            let outcome = gate.evaluate(ToolGateRequest {
+                name: tool.name.clone(),
+                kind: tool.kind,
+                arguments: args,
+                context: context.clone(),
+            }).await.map_err(|_| deny("Tool policy unavailable"))?;
+            if let ToolGateDecision::Deny { reason } = outcome.decision {
+                return Err(deny(&reason));
+            }
+            if prior.is_some_and(|approved| approved != outcome.arguments) {
+                return Err(deny("Conflicting tool policies"));
+            }
+            args = outcome.arguments;
+        }
+        if context.is_cancelled() {
+            return Err("Execution cancelled".into());
+        }
+        Ok(PreparedTool { tool, args, context })
+    }
+}
+
+/// A checked dispatch is single-use and cannot outlive its registered tool.
+pub(super) struct PreparedTool<'a> {
+    tool: &'a ToolSpec,
+    args: serde_json::Value,
+    #[cfg(feature = "llm-engine")]
+    context: ToolContext,
+}
+
+impl PreparedTool<'_> {
+    #[cfg(feature = "llm-engine")]
+    pub(super) fn arguments(&self) -> &serde_json::Value {
+        &self.args
+    }
+
+    pub(super) async fn execute(self) -> Result<ToolExecutionResult, String> {
+        let tool = self.tool;
+        let name = tool.name.as_str();
+        let args = self.args;
+        #[cfg(feature = "llm-engine")]
+        if self.context.is_cancelled() {
+            return Err("Execution cancelled".into());
+        }
         #[cfg(feature = "agent-observability")]
         let obs = obs_from_env_cached();
-
-        let tool = self
-            .tools
-            .get(name)
-            .ok_or_else(|| format!("Unknown tool: {}", name))?;
-        #[cfg(feature = "llm-engine")]
-        let (args, ctx) = {
-            let context = ctx.unwrap_or_default();
-            let mut gated_args = args;
-            if let Some(gate) = &self.gate {
-                let outcome = gate
-                    .evaluate(ToolGateRequest {
-                        name: name.to_string(),
-                        kind: tool.kind,
-                        arguments: gated_args,
-                        context: context.clone(),
-                    })
-                    .await?;
-                match outcome.decision {
-                    ToolGateDecision::Allow => {
-                        gated_args = outcome.arguments;
-                    }
-                    ToolGateDecision::Deny { reason } => {
-                        return Err(serde_json::json!({
-                            "error": "governance_denied",
-                            "reason": reason,
-                            "tool": name,
-                        })
-                        .to_string());
-                    }
-                }
-            }
-            (gated_args, Some(context))
-        };
         #[cfg(feature = "agent-observability")]
         let span_guard = obs.as_ref().map(|obs| {
             obs.span(
@@ -299,10 +342,7 @@ impl ToolRegistry {
         let fut = match &tool.executor {
             ToolExecutor::Simple(exec) => (exec)(args),
             #[cfg(feature = "llm-engine")]
-            ToolExecutor::WithContext(exec) => {
-                let context = ctx.unwrap_or_default();
-                (exec)(args, context)
-            }
+            ToolExecutor::WithContext(exec) => (exec)(args, self.context),
             ToolExecutor::Frontend => {
                 return Err(format!(
                     "Frontend tool '{}' must be executed by the AG-UI client",

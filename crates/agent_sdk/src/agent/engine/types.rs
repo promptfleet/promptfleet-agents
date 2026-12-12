@@ -64,7 +64,13 @@ pub type TurnFuture =
 ///
 /// The core loop calls `invoke_turn()` and processes the result uniformly.
 pub trait LlmTurnInvoker: Send + Sync {
-    fn invoke_turn(&self, request: llm_client::LlmRequest) -> TurnFuture;
+    /// Withhold trace events for these calls. The engine publishes the checked
+    /// arguments at dispatch, after policy evaluation and cancellation checks.
+    fn invoke_turn(
+        &self,
+        request: llm_client::LlmRequest,
+        deferred_calls: &std::collections::HashSet<String>,
+    ) -> TurnFuture;
 }
 
 // ===========================================================================
@@ -134,6 +140,8 @@ pub struct EngineResult {
 pub enum EngineError {
     /// Execution was cancelled by the caller or stream consumer.
     Cancelled,
+    /// A registered tool was blocked before dispatch.
+    ToolDenied { name: String, reason: String },
     /// The LLM provider returned an error or the stream failed.
     LlmFailed(String),
     /// The turn limit was reached without a final text response.
@@ -152,6 +160,7 @@ impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => write!(f, "Execution cancelled"),
+            Self::ToolDenied { name, reason } => write!(f, "Tool {name} denied: {reason}"),
             Self::LlmFailed(msg) => write!(f, "LLM request failed: {}", msg),
             Self::TurnLimit { turns } => write!(f, "Turn limit reached ({})", turns),
             Self::ToolCallLimit { count } => write!(f, "Tool call limit reached ({})", count),
@@ -305,6 +314,8 @@ impl ToolEngine {
         let tools = self.tools.clone();
         let config = self.config.clone();
 
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
         tokio::spawn(async move {
             let on_event = |event: AgentTraceEvent| {
                 let _ = tx.send(event);
@@ -320,15 +331,13 @@ impl ToolEngine {
                 &mut messages,
                 &on_event,
                 Some(event_sink),
-                None,
+                Some(flag),
                 None,
             )
             .await;
         });
 
-        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        }))
+        crate::agent::trace::owned_stream(rx, cancelled)
     }
 }
 

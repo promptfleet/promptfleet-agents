@@ -10,7 +10,7 @@
 
 use crate::agent::llm_invoker::LlmRequestDefaults;
 use crate::agent::tool_context::ToolContext;
-use crate::agent::tools::{ToolKind, ToolRegistry};
+use crate::agent::tools::{ToolExecutor, ToolKind, ToolRegistry};
 use crate::agent::trace::AgentTraceEvent;
 use llm_client::{ChatContentPart, ChatMessage, LlmRequest, ToolChoice, ToolSchema};
 use log::debug;
@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::control::RunControl;
 use super::types::{EngineConfig, EngineError, EngineResult, LlmTurnInvoker};
 
 // =========================================================================
@@ -52,14 +53,16 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
     let mut last_usage: Option<llm_client::Usage> = None;
     let mut accumulated_text = String::new();
 
-    loop {
-        if cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Err(EngineError::Cancelled);
-        }
+    let control = RunControl::new(cancel_flag);
+    let context = ToolContext::with_headers(
+        event_sink.unwrap_or_else(|| Arc::new(|_| {})),
+        control.flag(),
+        request_headers.unwrap_or_default(),
+    );
+    let deferred = tools.deferred_calls();
 
+    loop {
+        control.check()?;
         turns += 1;
 
         // ── Safety gates (checked before each LLM call) ─────────────
@@ -122,7 +125,9 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
         });
 
         // ── Invoke LLM turn ─────────────────────────────────────────
-        let turn_result = match invoker.invoke_turn(request).await {
+        control.check()?;
+        let invocation = invoker.invoke_turn(request, &deferred);
+        let turn_result = match control.wait(invocation, false).await? {
             Ok(r) => r,
             Err(e) => {
                 on_event(AgentTraceEvent::Failed {
@@ -154,9 +159,11 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                 tool_calls: Some(tool_call_requests),
                 ..Default::default()
             };
+            let request_index = messages.len();
             messages.push(assistant_msg);
 
-            for tc in &turn_result.tool_calls {
+            for (position, tc) in turn_result.tool_calls.iter().enumerate() {
+                control.check()?;
                 if config
                     .max_tool_calls
                     .is_some_and(|max_tool_calls| total_tool_calls >= max_tool_calls)
@@ -170,12 +177,49 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                     });
                 }
 
-                let arguments: serde_json::Value = serde_json::from_str(&tc.arguments_raw)
-                    .unwrap_or_else(|_| serde_json::json!({"_raw": tc.arguments_raw}));
+                let tool_start = std::time::Instant::now();
+                let mut prepared = None;
+                if let Some(tool) = tools.get(&tc.name) {
+                    let request = &mut messages[request_index].tool_calls.as_mut()
+                        .expect("assistant tool requests")[position];
+                    let check = tools.prepare(tool, request.arguments.clone(), context.clone());
+                    let call = match control.wait(check, false).await? {
+                        Ok(call) => call,
+                        Err(reason) => {
+                            let err = EngineError::ToolDenied { name: tc.name.clone(), reason };
+                            on_event(AgentTraceEvent::Failed { message: err.to_string() });
+                            return Err(err);
+                        }
+                    };
+                    if deferred.contains(&tc.name) {
+                        request.arguments = call.arguments().clone();
+                        control.check()?;
+                        on_event(AgentTraceEvent::ToolCallStarted {
+                            index: tc.index,
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: serde_json::Value::Null,
+                        });
+                        control.check()?;
+                        on_event(AgentTraceEvent::ToolCallArgsDelta {
+                            index: tc.index,
+                            id: tc.id.clone(),
+                            delta: request.arguments.to_string(),
+                        });
+                        control.check()?;
+                        on_event(AgentTraceEvent::ToolCallArgsCompleted {
+                            index: tc.index,
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: request.arguments.clone(),
+                        });
+                    }
+                    prepared = Some((tool, call));
+                }
 
-                if tools
-                    .get(&tc.name)
-                    .is_some_and(|tool| tool.kind == ToolKind::Frontend)
+                control.check()?;
+                if let Some((_, call)) = prepared.as_ref()
+                    .filter(|(tool, _)| tool.kind == ToolKind::Frontend)
                 {
                     // A frontend tool ends this server-side turn even though its
                     // result will be supplied by the AG-UI client. Close the turn
@@ -206,30 +250,18 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                             "__client_tool_pending": true,
                             "toolCallId": tc.id,
                             "toolName": tc.name,
-                            "arguments": arguments,
+                            "arguments": call.arguments(),
                         })),
                     });
                 }
 
-                let tool_start = std::time::Instant::now();
-                let tool_result = tools
-                    .execute_with_context(
-                        &tc.name,
-                        arguments,
-                        event_sink.as_ref().map(|sink| {
-                            let cf = cancel_flag
-                                .as_ref()
-                                .cloned()
-                                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                            match &request_headers {
-                                Some(hdrs) => {
-                                    ToolContext::with_headers(sink.clone(), cf, hdrs.clone())
-                                }
-                                None => ToolContext::new(sink.clone(), cf),
-                            }
-                        }),
-                    )
-                    .await;
+                let tool_result = match prepared {
+                    Some((tool, call)) => {
+                        let cooperative = matches!(tool.executor, ToolExecutor::WithContext(_));
+                        control.wait(call.execute(), cooperative).await?
+                    }
+                    None => Err(format!("Unknown tool: {}", tc.name)),
+                };
                 let duration_ms = tool_start.elapsed().as_millis() as u64;
 
                 match tool_result {

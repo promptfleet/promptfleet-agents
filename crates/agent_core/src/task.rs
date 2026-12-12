@@ -14,6 +14,8 @@ pub enum TaskPhase {
     #[default]
     Pending,
     Working,
+    #[serde(rename = "input_required")]
+    InputRequired,
     Completed,
     Failed,
     Cancelled,

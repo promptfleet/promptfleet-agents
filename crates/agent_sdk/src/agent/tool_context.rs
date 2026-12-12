@@ -61,6 +61,25 @@ impl ToolContext {
         }
     }
 
+    /// Hold a typed request until the engine can end the turn consistently.
+    /// The tool's JSON output is never a source of approval or continuation IDs.
+    pub(super) fn for_interaction(
+        &self,
+        pending: Arc<std::sync::OnceLock<crate::interaction::InteractionRequest>>,
+    ) -> Self {
+        let downstream = self.event_sink.clone();
+        let cancelled = self.cancelled.clone();
+        let sink = move |event| match event {
+            AgentTraceEvent::InteractionRequested { request } => {
+                if pending.set(request).is_err() {
+                    cancelled.store(true, Ordering::Release);
+                }
+            }
+            other => downstream(other),
+        };
+        Self { event_sink: Arc::new(sink), ..self.clone() }
+    }
+
     /// Emit a trace event from inside tool execution.
     pub fn emit(&self, event: AgentTraceEvent) {
         (self.event_sink)(event);

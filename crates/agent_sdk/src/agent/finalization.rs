@@ -18,7 +18,8 @@ use std::sync::Arc;
 /// Map a sentinel-task label to the runtime task phase.
 pub(super) fn map_task_phase(state: &str) -> Option<TaskPhase> {
     match state {
-        "working" | "input_required" => Some(TaskPhase::Working),
+        "working" => Some(TaskPhase::Working),
+        "input_required" => Some(TaskPhase::InputRequired),
         "completed" => Some(TaskPhase::Completed),
         "failed" | "rejected" => Some(TaskPhase::Failed),
         "canceled" => Some(TaskPhase::Cancelled),

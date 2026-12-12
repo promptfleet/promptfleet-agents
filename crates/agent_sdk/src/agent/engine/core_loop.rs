@@ -179,10 +179,19 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
 
                 let tool_start = std::time::Instant::now();
                 let mut prepared = None;
+                let mut interaction = None;
                 if let Some(tool) = tools.get(&tc.name) {
                     let request = &mut messages[request_index].tool_calls.as_mut()
                         .expect("assistant tool requests")[position];
-                    let check = tools.prepare(tool, request.arguments.clone(), context.clone());
+                    let ctx = if tool.kind == ToolKind::Interaction {
+                        let pending = Arc::new(std::sync::OnceLock::new());
+                        let captured = context.for_interaction(pending.clone());
+                        interaction = Some(pending);
+                        captured
+                    } else {
+                        context.clone()
+                    };
+                    let check = tools.prepare(tool, request.arguments.clone(), ctx);
                     let call = match control.wait(check, false).await? {
                         Ok(call) => call,
                         Err(reason) => {
@@ -246,6 +255,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                         usage: last_usage,
                         turns_used: turns,
                         tool_calls_made: total_tool_calls + 1,
+                        suspension: None,
                         stop_signal: Some(serde_json::json!({
                             "__client_tool_pending": true,
                             "toolCallId": tc.id,
@@ -263,6 +273,65 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                     None => Err(format!("Unknown tool: {}", tc.name)),
                 };
                 let duration_ms = tool_start.elapsed().as_millis() as u64;
+
+                if let Some(pending) = interaction {
+                    let request = pending.get().filter(|request| {
+                        tool_result.is_ok()
+                            && !request.interaction_id.trim().is_empty()
+                            && !request.question.trim().is_empty()
+                            && request.continuation_id.as_deref().is_some_and(|id| !id.is_empty())
+                    });
+                    let Some(request) = request else {
+                        on_event(AgentTraceEvent::Failed {
+                            message: EngineError::InvalidInteraction.to_string(),
+                        });
+                        return Err(EngineError::InvalidInteraction);
+                    };
+                    // Discard all other proposals in this response. A resume
+                    // starts a fresh, authorized turn with the human answer.
+                    messages[request_index].tool_calls.as_mut()
+                        .expect("assistant tool requests").truncate(position + 1);
+                    let wait = crate::interaction::InteractionWait {
+                        request: request.clone(),
+                        tool_call_id: tc.id.clone(),
+                    };
+                    let pending_result = serde_json::json!({
+                        "interaction_id": request.interaction_id,
+                        "status": "interaction_pending",
+                    });
+                    messages.push(ChatMessage {
+                        role: "tool".into(),
+                        tool_call_id: Some(tc.id.clone()),
+                        content: Some(pending_result.to_string()),
+                        ..Default::default()
+                    });
+                    on_event(AgentTraceEvent::InteractionRequested { request: request.clone() });
+                    on_event(AgentTraceEvent::ToolCallCompleted {
+                        index: tc.index,
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        result: pending_result,
+                        duration_ms,
+                        success: true,
+                    });
+                    on_event(AgentTraceEvent::TurnCompleted {
+                        turn: turns,
+                        finish_reason: Some("input_required".into()),
+                    });
+                    control.check()?;
+                    on_event(AgentTraceEvent::Suspended {
+                        wait: wait.clone(),
+                        usage: last_usage.clone(),
+                    });
+                    return Ok(EngineResult {
+                        text: None,
+                        usage: last_usage,
+                        turns_used: turns,
+                        tool_calls_made: total_tool_calls + 1,
+                        stop_signal: None,
+                        suspension: Some(wait),
+                    });
+                }
 
                 match tool_result {
                     Ok(out) => {
@@ -285,6 +354,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
                                 usage: last_usage,
                                 turns_used: turns,
                                 tool_calls_made: total_tool_calls + 1,
+                                suspension: None,
                                 stop_signal: Some(out.output),
                             });
                         }
@@ -381,6 +451,7 @@ pub(crate) async fn execute<F: Fn(AgentTraceEvent)>(
             usage: last_usage,
             turns_used: turns,
             tool_calls_made: total_tool_calls,
+            suspension: None,
             stop_signal: None,
         });
     }

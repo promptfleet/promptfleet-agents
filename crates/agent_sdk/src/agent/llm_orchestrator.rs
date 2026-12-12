@@ -47,7 +47,8 @@ use std::sync::atomic::AtomicBool;
 /// the LLM generates tokens and tools are executed.
 ///
 /// The returned [`crate::agent::trace::AgentTraceStream`] completes when the agent finishes
-/// (either with [`crate::agent::trace::AgentTraceEvent::Completed`] or
+/// (with [`crate::agent::trace::AgentTraceEvent::Completed`],
+/// [`crate::agent::trace::AgentTraceEvent::Suspended`] or
 /// [`crate::agent::trace::AgentTraceEvent::Failed`]).
 ///
 /// # Implementation
@@ -726,6 +727,21 @@ pub(crate) async fn execute_runtime(
 
     match result {
         Ok(engine_result) => {
+            if let Some(wait) = engine_result.suspension {
+                return Response::task(
+                    TaskOpts {
+                        state: Some(TaskPhase::InputRequired),
+                        status_text: Some(wait.request.question.clone()),
+                        task_meta: Some(std::collections::HashMap::from([
+                            ("interaction_wait".into(), serde_json::json!(&wait)),
+                        ])),
+                        history_parts: Some(vec![ContentPart::Text(wait.request.question)]),
+                        ..Default::default()
+                    },
+                    msg_ctx,
+                    task_ctx,
+                );
+            }
             if let Some(ref stop_signal) = engine_result.stop_signal {
                 // Sentinel tool (checkpoint_task) signalled stop — extract args
                 if let Some(args) = stop_signal.get("__checkpoint_args") {
@@ -835,7 +851,13 @@ pub(crate) async fn execute_runtime(
             let reason = engine_err.to_string();
             debug!("execute_runtime: engine error: {}", reason);
 
-            if policy.finalize_required {
+            use crate::agent::engine::EngineError;
+            let may_finalize = !matches!(
+                engine_err,
+                EngineError::ToolDenied { .. } | EngineError::Cancelled
+                    | EngineError::InvalidInteraction | EngineError::Timeout { .. }
+            );
+            if policy.finalize_required && may_finalize {
                 let post = format!("Stop reason: {}", reason);
                 match run_finalization_turn(
                     llm.clone(),
@@ -1095,6 +1117,36 @@ mod adapter_compat_tests {
 
     fn llm_response_from_chat_json(v: serde_json::Value) -> llm_client::LlmResponse {
         serde_json::from_value(v).expect("fixture deserializes to LlmResponse")
+    }
+
+    #[tokio::test]
+    async fn test_a2a_wait_blocks_forced_finalization_and_preserves_input_state() {
+        let invoker = Arc::new(MockRequestInvoker::new(vec![Ok(llm_response_from_chat_json(
+            json!({"choices":[{"index":0, "finish_reason":"tool_calls", "message":{
+                "role":"assistant", "tool_calls":[{
+                    "id":"ask-1", "name":"ask_question", "arguments":{"question":"Which day?"}
+                }]
+            }}]}),
+        ))]));
+        let mut tools = ToolRegistry::new();
+        for spec in crate::agent::interaction_tools::make_interaction_tools() {
+            tools.register(spec);
+        }
+        let result = crate::a2a::execute_a2a(
+            invoker.clone(),
+            "scripted",
+            &tools,
+            &LlmPolicy { finalize_required: true, ..Default::default() },
+            &test_msg_ctx("choose a day"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ).await.expect("A2A task response");
+        let MessageSendResponse::Task(task) = result else { panic!("missing task") };
+        assert_eq!(task.status.state, TaskState::InputRequired);
+        assert_eq!(invoker.call_count(), 1);
     }
 
     #[tokio::test]

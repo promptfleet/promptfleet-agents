@@ -160,7 +160,8 @@ pub fn map_trace_to_agent_io(event: AgentTraceEvent, ctx: &IoEventContext) -> Ve
                 }]
             }
         }
-        AgentTraceEvent::InteractionRequested { .. } => Vec::new(),
+        // The stream driver owns the interrupt snapshot and terminal event.
+        AgentTraceEvent::InteractionRequested { .. } | AgentTraceEvent::Suspended { .. } => Vec::new(),
         AgentTraceEvent::AppActionRequested { request } => vec![AgentIoEvent::Custom {
             name: "app_action_requested".to_string(),
             value: request,

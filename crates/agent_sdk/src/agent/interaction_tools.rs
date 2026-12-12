@@ -5,11 +5,9 @@
 //! through the [`ToolContext`] event sink and return immediately with a
 //! `{ status: "interaction_pending", interaction_id }` result.
 //!
-//! The run driver detects the pending interaction and emits `run_input_required`
-//! instead of `run_finished`, signalling the frontend to show the interaction UI.
-//! On the next run, the user's response arrives as a `ContentPart::Data` with
-//! key `"interaction_response"`, which the LLM reads from conversation history
-//! to continue from where it paused.
+//! The engine ends the current turn with a typed suspension. A host accepts
+//! a current human answer through PendingInteraction. An answer provides
+//! context for a new turn and never grants another tool permission.
 //!
 //! ## Policy (hardcoded, not exposed to the LLM)
 //!
@@ -105,6 +103,7 @@ fn make_ask_confirmation() -> ToolSpec {
                 let question = args
                     .get("question")
                     .and_then(|v| v.as_str())
+                    .filter(|text| !text.trim().is_empty())
                     .ok_or_else(|| "Missing required: question".to_string())?
                     .to_string();
 
@@ -140,7 +139,7 @@ fn make_ask_confirmation() -> ToolSpec {
                     allow_cancel: true,
                     default_option_id: None,
                     timeout_ms: None,
-                    continuation_id: None,
+                    continuation_id: Some(Uuid::new_v4().to_string()),
                     source_node: None,
                     metadata: target_tool.map(|t| json!({ "target_tool": t })),
                 };
@@ -176,6 +175,7 @@ fn make_ask_question() -> ToolSpec {
                 let question = args
                     .get("question")
                     .and_then(|v| v.as_str())
+                    .filter(|text| !text.trim().is_empty())
                     .ok_or_else(|| "Missing required: question".to_string())?
                     .to_string();
 
@@ -208,7 +208,7 @@ fn make_ask_question() -> ToolSpec {
                     allow_cancel: true,
                     default_option_id: None,
                     timeout_ms: None,
-                    continuation_id: None,
+                    continuation_id: Some(Uuid::new_v4().to_string()),
                     source_node: None,
                     metadata: None,
                 };

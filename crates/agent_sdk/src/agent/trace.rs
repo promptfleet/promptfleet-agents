@@ -200,6 +200,12 @@ pub enum AgentTraceEvent {
     /// The agent requested explicit user interaction (question/confirmation).
     InteractionRequested { request: InteractionRequest },
 
+    /// The attempt has stopped. A new attempt requires a current human reply.
+    Suspended {
+        wait: crate::interaction::InteractionWait,
+        usage: Option<llm_client::Usage>,
+    },
+
     /// The agent requested an app/control-plane mediated action.
     ///
     /// The SDK treats the payload as an opaque app-action envelope. Trusted

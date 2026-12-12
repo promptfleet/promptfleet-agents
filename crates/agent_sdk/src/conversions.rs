@@ -108,6 +108,7 @@ pub fn task_phase_to_a2a(phase: &TaskPhase) -> TaskState {
     match phase {
         TaskPhase::Pending => TaskState::Submitted,
         TaskPhase::Working => TaskState::Working,
+        TaskPhase::InputRequired => TaskState::InputRequired,
         TaskPhase::Completed => TaskState::Completed,
         TaskPhase::Failed => TaskState::Failed,
         TaskPhase::Cancelled => TaskState::Canceled,
@@ -119,7 +120,7 @@ pub fn task_phase_from_a2a(state: &TaskState) -> TaskPhase {
     match state {
         TaskState::Submitted => TaskPhase::Pending,
         TaskState::Working => TaskPhase::Working,
-        TaskState::InputRequired => TaskPhase::Working,
+        TaskState::InputRequired => TaskPhase::InputRequired,
         TaskState::Completed => TaskPhase::Completed,
         TaskState::Failed => TaskPhase::Failed,
         TaskState::Canceled => TaskPhase::Cancelled,
@@ -271,6 +272,7 @@ mod tests {
         for phase in [
             TaskPhase::Pending,
             TaskPhase::Working,
+            TaskPhase::InputRequired,
             TaskPhase::Completed,
             TaskPhase::Failed,
             TaskPhase::Cancelled,

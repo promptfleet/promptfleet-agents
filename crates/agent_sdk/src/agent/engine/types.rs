@@ -129,6 +129,8 @@ pub struct EngineResult {
     /// If a sentinel tool (e.g. `checkpoint_task`) signalled stop,
     /// its output is captured here for the adapter to interpret.
     pub stop_signal: Option<serde_json::Value>,
+    /// A typed human wait ends this attempt, including any remaining tool proposals.
+    pub suspension: Option<crate::interaction::InteractionWait>,
 }
 
 // ===========================================================================
@@ -142,6 +144,8 @@ pub enum EngineError {
     Cancelled,
     /// A registered tool was blocked before dispatch.
     ToolDenied { name: String, reason: String },
+    /// An interaction tool did not produce one valid typed request.
+    InvalidInteraction,
     /// The LLM provider returned an error or the stream failed.
     LlmFailed(String),
     /// The turn limit was reached without a final text response.
@@ -161,6 +165,7 @@ impl std::fmt::Display for EngineError {
         match self {
             Self::Cancelled => write!(f, "Execution cancelled"),
             Self::ToolDenied { name, reason } => write!(f, "Tool {name} denied: {reason}"),
+            Self::InvalidInteraction => write!(f, "Invalid interaction request"),
             Self::LlmFailed(msg) => write!(f, "LLM request failed: {}", msg),
             Self::TurnLimit { turns } => write!(f, "Turn limit reached ({})", turns),
             Self::ToolCallLimit { count } => write!(f, "Tool call limit reached ({})", count),

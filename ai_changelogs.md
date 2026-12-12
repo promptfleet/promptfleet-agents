@@ -1,5 +1,30 @@
 # AI Changelogs
 
+## 2026-12-12 — Typed input suspension and single-use replies
+
+### Summary
+
+The first human question or confirmation closes the turn, discards pending
+proposals and returns a typed suspension. A2A carries InputRequired. The AG-UI
+driver snapshots only the effective calls and emits one interrupt. Resuming
+requires a matching continuation and explicit, current answer. One pending
+instance accepts at most one resolution. The host owns authentication,
+durable consumption, task identity and authorization of any subsequent tool.
+
+### Files modified
+
+- `crates/agent_core/src/task.rs` and `crates/agent_sdk/src/conversions.rs`
+- `crates/agent_sdk/src/interaction.rs`, `src/agent/` engine, registry, trace, context and runtime
+- `crates/agent_sdk/src/streaming/{driver,mapper}.rs`
+- `crates/agent_sdk/tests/{interaction_wait,dispatch_policy,support/scripted}.rs`
+
+### Tests
+
+- The two original interruption probes ran two and one unauthorized counters respectively. Both now stay at zero.
+- `cargo test --locked -p pf_agent_core` passed 10 tests.
+- `cargo test --locked --no-fail-fast -p pf_agent_sdk --features llm-engine,context-window,structured-io,interactive-tools,mcp-client,sub-agents,agui-stream,test-support --lib --tests` passed 319 tests. Clippy completed with existing warnings.
+- WASI checks passed for both crates and the reduced engine feature set.
+
 ## 2026-12-12 — Policy composition and cancellation at tool dispatch
 
 ### Summary

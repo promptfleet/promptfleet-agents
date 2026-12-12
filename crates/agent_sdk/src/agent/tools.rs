@@ -256,8 +256,9 @@ impl ToolRegistry {
     /// and any governed tool's arguments until the dispatch check has passed.
     #[cfg(feature = "llm-engine")]
     pub(super) fn deferred_calls(&self) -> std::collections::HashSet<String> {
+        let can_suspend = self.tools.values().any(|tool| tool.kind == ToolKind::Interaction);
         self.tools.values()
-            .filter(|tool| !self.gates.is_empty() || tool.kind == ToolKind::Frontend)
+            .filter(|tool| can_suspend || !self.gates.is_empty() || tool.kind == ToolKind::Frontend)
             .map(|tool| tool.name.clone())
             .collect()
     }

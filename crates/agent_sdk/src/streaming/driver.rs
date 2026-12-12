@@ -188,7 +188,8 @@ impl AgUiStream {
             AgentTraceEvent::ToolCallCompleted { .. } => {
                 self.summary.tool_calls_count += 1;
             }
-            AgentTraceEvent::Completed { usage, .. } => {
+            AgentTraceEvent::Completed { usage, .. }
+            | AgentTraceEvent::Suspended { usage, .. } => {
                 self.summary.usage = usage.clone();
             }
             _ => {}
@@ -333,7 +334,7 @@ impl AgUiStream {
         }
         if matches!(
             event,
-            AgentTraceEvent::Completed { .. } | AgentTraceEvent::Failed { .. }
+            AgentTraceEvent::Completed { .. } | AgentTraceEvent::Suspended { .. } | AgentTraceEvent::Failed { .. }
         ) {
             self.maybe_emit_text_message_end();
         }
@@ -344,7 +345,7 @@ impl AgUiStream {
 
         // AG-UI interrupts are terminal outcomes. Snapshot the state and messages
         // needed for replay before emitting the interrupting RUN_FINISHED.
-        let mapped = if matches!(event, AgentTraceEvent::Completed { .. })
+        let mapped = if matches!(event, AgentTraceEvent::Completed { .. } | AgentTraceEvent::Suspended { .. })
             && self.summary.status == RunStatus::InputRequired
         {
             vec![

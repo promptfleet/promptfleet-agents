@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::EngineError;
 
-pub(super) struct RunControl {
+pub(crate) struct RunControl {
     flag: Arc<AtomicBool>,
 }
 

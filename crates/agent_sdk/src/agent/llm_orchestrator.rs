@@ -190,12 +190,18 @@ pub(crate) fn run_tools_loop_stream_with_skills_and_history_runtime(
     let trace_context = observability::get_current_context();
 
     let loop_future = async move {
+        let control = crate::agent::engine::control::RunControl::new(Some(cancel_flag_for_task.clone()));
         let prepared_history = match task_ctx.as_ref() {
-            Some(task_ctx) => Some(
-                history_policy_runtime
-                    .prepare_turn(task_ctx, &msg_ctx, system_message.as_deref())
-                    .await,
-            ),
+            Some(ctx) => {
+                let prepare = history_policy_runtime.prepare_turn(ctx, &msg_ctx, system_message.as_deref());
+                match control.wait(prepare, false).await {
+                    Ok(result) => Some(result),
+                    Err(err) => {
+                        let _ = tx.send(AgentTraceEvent::Failed { message: err.to_string() });
+                        return;
+                    }
+                }
+            }
             None => None,
         };
         let (effective_system_message, retained_history) = match prepared_history {

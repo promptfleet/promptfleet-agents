@@ -41,6 +41,11 @@ pub(crate) trait HistoryPolicyRuntime: Send + Sync {
         system_message: Option<&str>,
     ) -> SdkResult<Option<ContinuationUpdate>>;
 
+    #[cfg(all(feature = "llm-engine", feature = "context-window", not(target_arch = "wasm32")))]
+    fn bind(&self, _access: llm_context_core::MemoryAccess) -> SdkResult<Arc<dyn HistoryPolicyRuntime>> {
+        Err(crate::error::SdkError::configuration("scoped runs require HistoryManager"))
+    }
+
     fn descriptor(&self) -> ContinuationStrategyDescriptor;
 }
 
@@ -77,8 +82,9 @@ impl HistoryPolicyRuntime for PassThroughHistoryPolicyRuntime {
 }
 
 #[cfg(feature = "context-window")]
+#[derive(Clone)]
 pub(crate) struct ContextWindowHistoryPolicyRuntime {
-    agent_id: String,
+    access: Option<llm_context_core::MemoryAccess>,
     policy: HistoryPolicyConfig,
     summarizer: Option<Arc<dyn llm_context_core::history::Summarizer>>,
     memory: Option<Arc<dyn llm_context_core::LongTermMemory>>,
@@ -87,13 +93,12 @@ pub(crate) struct ContextWindowHistoryPolicyRuntime {
 #[cfg(feature = "context-window")]
 impl ContextWindowHistoryPolicyRuntime {
     pub(crate) fn new(
-        agent_id: String,
         policy: HistoryPolicyConfig,
         summarizer: Option<Arc<dyn llm_context_core::history::Summarizer>>,
         memory: Option<Arc<dyn llm_context_core::LongTermMemory>>,
     ) -> Self {
         Self {
-            agent_id,
+            access: None,
             policy,
             summarizer,
             memory,
@@ -114,8 +119,12 @@ impl ContextWindowHistoryPolicyRuntime {
         if let Some(summarizer) = &self.summarizer {
             manager = manager.with_summarizer(summarizer.clone());
         }
-        if let Some(memory) = &self.memory {
-            manager = manager.with_memory(memory.clone());
+        if let Some(access) = &self.access {
+            if let Some(memory) = &self.memory {
+                manager = manager.with_memory(memory.clone(), access.clone());
+            }
+            // Only the host's exact-thread history may accompany this run.
+            return manager;
         }
 
         let persisted_summaries = task_ctx
@@ -139,13 +148,6 @@ impl ContextWindowHistoryPolicyRuntime {
         )
     }
 
-    fn memory_filters(&self, task_ctx: &TaskContext) -> llm_context_core::MemoryFilters {
-        llm_context_core::MemoryFilters {
-            agent_id: Some(self.agent_id.clone()),
-            conversation_id: task_ctx.context_id.clone(),
-            ..Default::default()
-        }
-    }
 }
 
 #[cfg(feature = "context-window")]
@@ -167,9 +169,9 @@ impl HistoryPolicyRuntime for ContextWindowHistoryPolicyRuntime {
                 system_message,
                 &history_json,
                 &current_turn,
-                &self.memory_filters(task_ctx),
             )
-            .await;
+            .await
+            .map_err(crate::error::SdkError::configuration)?;
 
         let (system_message, retained_history_json) =
             split_prepared_messages(prepared, &current_turn[0]);
@@ -210,21 +212,14 @@ impl HistoryPolicyRuntime for ContextWindowHistoryPolicyRuntime {
                 system_message,
                 &history_json,
                 &current_turn,
-                &self.memory_filters(task_ctx),
             )
-            .await;
+            .await
+            .map_err(crate::error::SdkError::configuration)?;
         let (_, retained_history_json) = split_prepared_messages(prepared, &current_turn[0]);
         let evicted = diff_evicted_messages(&history_json, &retained_history_json);
 
         let mut manager = self.build_manager(Some(task_ctx));
-        manager
-            .on_turn_complete(
-                &evicted,
-                &self.agent_id,
-                None,
-                task_ctx.context_id.as_deref(),
-            )
-            .await;
+        manager.on_turn_complete(&evicted).await;
 
         let payload = payload_from_summaries(manager.summaries());
 
@@ -232,6 +227,14 @@ impl HistoryPolicyRuntime for ContextWindowHistoryPolicyRuntime {
             strategy: self.descriptor(),
             payload,
         }))
+    }
+
+    #[cfg(all(feature = "llm-engine", not(target_arch = "wasm32")))]
+    fn bind(&self, access: llm_context_core::MemoryAccess) -> SdkResult<Arc<dyn HistoryPolicyRuntime>> {
+        if self.policy.enable_long_term_memory && self.memory.is_none() {
+            return Err(crate::error::SdkError::configuration("memory store required"));
+        }
+        Ok(Arc::new(Self { access: Some(access), ..self.clone() }))
     }
 
     fn descriptor(&self) -> ContinuationStrategyDescriptor {
@@ -249,14 +252,13 @@ pub(crate) fn default_runtime() -> Arc<dyn HistoryPolicyRuntime> {
 
 #[cfg(feature = "context-window")]
 pub(crate) fn build_history_policy_runtime(
-    agent_id: String,
     policy: Option<&HistoryPolicyConfig>,
     summarizer: Option<Arc<dyn llm_context_core::history::Summarizer>>,
     memory: Option<Arc<dyn llm_context_core::LongTermMemory>>,
 ) -> Arc<dyn HistoryPolicyRuntime> {
     match policy {
         Some(policy) if policy.mode == HistoryPolicyMode::HistoryManager => Arc::new(
-            ContextWindowHistoryPolicyRuntime::new(agent_id, policy.clone(), summarizer, memory),
+            ContextWindowHistoryPolicyRuntime::new(policy.clone(), summarizer, memory),
         ),
         _ => default_runtime(),
     }
@@ -264,7 +266,6 @@ pub(crate) fn build_history_policy_runtime(
 
 #[cfg(not(feature = "context-window"))]
 pub(crate) fn build_history_policy_runtime(
-    _agent_id: String,
     _policy: Option<&HistoryPolicyConfig>,
 ) -> Arc<dyn HistoryPolicyRuntime> {
     default_runtime()
@@ -505,7 +506,6 @@ mod tests {
     #[tokio::test]
     async fn history_manager_runtime_trims_history_but_keeps_system_message() {
         let runtime = ContextWindowHistoryPolicyRuntime::new(
-            "agent-1".to_string(),
             HistoryPolicyConfig {
                 mode: HistoryPolicyMode::HistoryManager,
                 strategy: HistoryStrategyKind::SlidingWindow,
@@ -541,7 +541,6 @@ mod tests {
     #[tokio::test]
     async fn history_manager_runtime_completed_turn_emits_summary_payload() {
         let runtime = ContextWindowHistoryPolicyRuntime::new(
-            "agent-1".to_string(),
             HistoryPolicyConfig {
                 mode: HistoryPolicyMode::HistoryManager,
                 strategy: HistoryStrategyKind::SlidingWindowWithSummary,

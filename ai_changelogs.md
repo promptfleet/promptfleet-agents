@@ -1,5 +1,24 @@
 # AI Changelogs
 
+## 2026-12-12 — Scope each direct-stream transcript and memory lookup
+
+### Summary
+
+- Added `Agent::run_scoped_stream` for host-resolved thread identity, explicitly permitted private data and reviewed team facts. Empty and omitted transcripts take the same checked path. Revoke active reads with the run's Stop flag.
+- Breaking change to `LongTermMemory` and `HistoryManager`. Every entry, read, correction and deletion requires an exact partition. The host authorizes mutations. Conversation summaries remain in their originating continuation. Retrieved notes do not enter system instructions.
+
+### Files modified
+
+- `crates/llm_context_core/src/{memory,history,lib}.rs`
+- `crates/agent_sdk/src/agent/{core,history_policy,llm_orchestrator,engine/control,engine/mod}.rs`
+- `crates/agent_sdk/tests/scoped_history.rs`
+
+### Tests
+
+- `cargo test --locked -p pf_llm_context_core` passed 27 tests. Clippy passed for its targets.
+- Selected SDK library and integration suite passed 324 tests including five outgoing-request checks for missing grants, subject separation, correction and deletion on resume, untrusted results and interrupted lookup.
+- WASI checks passed for the context library, default SDK and reduced SDK with context, tools, structured I/O and observability.
+
 ## 2026-12-12 — Typed input suspension and single-use replies
 
 ### Summary

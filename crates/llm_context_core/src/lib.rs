@@ -30,6 +30,9 @@ pub mod tokens;
 
 pub use budget::ContextBudget;
 pub use history::{HistoryManager, HistoryManagerConfig};
-pub use memory::{LongTermMemory, MemoryEntry, MemoryFilters, MemoryType};
+pub use memory::{
+    LongTermMemory, MemoryAccess, MemoryEntry, MemoryFilters, MemoryId, MemoryScope, MemoryType,
+    ThreadKey,
+};
 pub use strategy::{ContextStrategy, ContextStrategyKind};
 pub use tokens::estimate_tokens;

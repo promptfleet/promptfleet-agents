@@ -32,6 +32,14 @@ use crate::{
     services::ServiceContainer,
 };
 
+/// Transcript loaded by the host from its authoritative history store.
+/// Its key is checked independently of message metadata on every resume.
+#[cfg(all(feature = "llm-engine", feature = "context-window", not(target_arch = "wasm32")))]
+pub struct ScopedHistory {
+    pub thread: llm_context_core::ThreadKey,
+    pub messages: Vec<agent_core::AgentMessage>,
+}
+
 #[cfg(feature = "llm-engine")]
 #[derive(Clone)]
 struct RequestRuntimeConfig {
@@ -166,14 +174,13 @@ impl Agent {
             super::task_store::build_default_runtime_task_store(storage_prefix)?;
         #[cfg(feature = "context-window")]
         let history_policy_runtime = build_history_policy_runtime(
-            config.name.clone(),
             config.history_policy.as_ref(),
             None,
             None,
         );
         #[cfg(not(feature = "context-window"))]
         let history_policy_runtime =
-            build_history_policy_runtime(config.name.clone(), config.history_policy.as_ref());
+            build_history_policy_runtime(config.history_policy.as_ref());
 
         let services = ServiceContainer::new();
         let skill_registry = SkillRegistry::new();
@@ -518,6 +525,66 @@ impl Agent {
         request_headers: Option<Arc<std::collections::HashMap<String, String>>>,
         additional_tools: super::tools::ToolRegistry,
     ) -> SdkResult<super::trace::AgentTraceStream> {
+        #[cfg(feature = "context-window")]
+        if self.config.history_policy.as_ref().is_some_and(|p| p.enable_long_term_memory) {
+            return Err(SdkError::configuration("long-term memory requires a scoped stream"));
+        }
+        self.stream_with_policy(
+            input, history, cancel_flag, request_headers, additional_tools, self.history_policy_runtime.clone(),
+        )
+    }
+
+    /// The host resolves access afresh for each run and supplies the matching
+    /// transcript. No access, thread or role is inferred from message metadata.
+    #[cfg(all(feature = "llm-engine", feature = "context-window", not(target_arch = "wasm32")))]
+    pub fn run_scoped_stream(
+        &self,
+        input: agent_core::AgentMessage,
+        access: llm_context_core::MemoryAccess,
+        history: Option<ScopedHistory>,
+        request_headers: Option<Arc<std::collections::HashMap<String, String>>>,
+        additional_tools: super::tools::ToolRegistry,
+    ) -> SdkResult<super::trace::AgentTraceStream> {
+        use agent_core::{ContentPart, Role};
+
+        if access.revoked() || input.role != Role::User || input.parts.iter().any(|part| {
+            matches!(part, ContentPart::ToolCall { .. } | ContentPart::ToolResult { .. })
+        }) {
+            return Err(SdkError::invalid_input("invalid scoped input or expired access"));
+        }
+        let messages = match history {
+            Some(history) if &history.thread == access.thread() => history.messages,
+            Some(_) => return Err(SdkError::invalid_input("history scope mismatch")),
+            None => Vec::new(),
+        };
+        if messages.iter().any(|m| {
+            !matches!(m.role, Role::User | Role::Agent)
+                || m.parts.iter().any(|p| !matches!(p, ContentPart::Text(_)))
+        }) {
+            return Err(SdkError::invalid_input("expected a user and assistant text transcript"));
+        }
+        let cancel_flag = access.cancellation();
+        let runtime = self.history_policy_runtime.bind(access)?;
+        self.stream_with_policy(
+            input,
+            Some(agent_core::ConversationContext::new(messages)),
+            Some(cancel_flag),
+            request_headers,
+            additional_tools,
+            runtime,
+        )
+    }
+
+    #[cfg(all(feature = "llm-engine", not(target_arch = "wasm32")))]
+    fn stream_with_policy(
+        &self,
+        input: agent_core::AgentMessage,
+        history: Option<agent_core::ConversationContext>,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        request_headers: Option<Arc<std::collections::HashMap<String, String>>>,
+        additional_tools: super::tools::ToolRegistry,
+        history_runtime: Arc<dyn HistoryPolicyRuntime>,
+    ) -> SdkResult<super::trace::AgentTraceStream> {
         let runtime = self.stream_runtime.as_ref().ok_or_else(|| {
             SdkError::feature_not_enabled(
                 "llm streaming runtime not configured; call configure_llm_runtime with a stream-capable client",
@@ -539,7 +606,7 @@ impl Agent {
                 runtime.request_defaults.clone(),
                 cancel_flag,
                 request_headers,
-                self.history_policy_runtime.clone(),
+                history_runtime,
             ),
         )
     }
@@ -580,7 +647,6 @@ impl Agent {
         memory: Option<Arc<dyn llm_context_core::LongTermMemory>>,
     ) {
         self.history_policy_runtime = build_history_policy_runtime(
-            self.config.name.clone(),
             self.config.history_policy.as_ref(),
             summarizer,
             memory,

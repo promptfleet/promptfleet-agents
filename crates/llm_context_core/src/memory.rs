@@ -1,188 +1,228 @@
-//! Long-term memory trait ports.
-//!
-//! Defines the interface for cross-conversation semantic memory backends
-//! (e.g. Qdrant + embeddings). This module contains only trait definitions
-//! and types — implementations live in `agent_memory_store`.
-//!
-//! WASM-compatible: no async runtime dependencies.
+//! Exact memory partitions and a runtime-independent storage port.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Type of memory entry — helps with filtering and relevance scoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryType {
-    /// Summarized conversation segment.
     Summary,
-    /// Extracted factual statement (e.g. "User prefers dark mode").
     Fact,
-    /// User instruction or preference.
     Instruction,
-    /// Compressed tool result worth remembering.
     ToolResult,
-    /// Arbitrary user-defined type.
     Custom(String),
 }
 
-/// A single memory entry stored in the long-term memory backend.
+/// Opaque owner-supplied key. An absent identifier can never widen a query.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct MemoryId(String);
+
+impl MemoryId {
+    pub fn new(value: impl Into<String>) -> Result<Self, &'static str> {
+        Self::try_from(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for MemoryId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+            return Err("invalid memory identifier");
+        }
+        Ok(Self(value))
+    }
+}
+
+/// The same bot and conversation names can exist in different workspaces.
+/// In a shared thread the host supplies the authorized audience as subject.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadKey {
+    pub context: MemoryId,
+    pub bot: MemoryId,
+    pub subject: MemoryId,
+    pub thread: MemoryId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "partition", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryScope {
+    Thread(ThreadKey),
+    Private { context: MemoryId, bot: MemoryId, subject: MemoryId },
+    Reviewed { context: MemoryId, bot: MemoryId, team: MemoryId },
+}
+
+impl ThreadKey {
+    pub fn private(&self) -> MemoryScope {
+        MemoryScope::Private {
+            context: self.context.clone(),
+            bot: self.bot.clone(),
+            subject: self.subject.clone(),
+        }
+    }
+
+    pub fn reviewed(&self, team: MemoryId) -> MemoryScope {
+        MemoryScope::Reviewed { context: self.context.clone(), bot: self.bot.clone(), team }
+    }
+}
+
+/// One run's server-resolved grants. Deliberately has no wire representation.
+/// The owner must resolve membership again on resume and revoke active runs
+/// when rights change. Never derive grants from a message or its metadata.
+#[derive(Clone, Debug)]
+pub struct MemoryAccess {
+    thread: ThreadKey,
+    private: bool,
+    team: Option<MemoryId>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl MemoryAccess {
+    pub fn new(thread: ThreadKey, cancelled: Arc<AtomicBool>) -> Self {
+        Self { thread, private: false, team: None, cancelled }
+    }
+
+    pub fn with_private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    pub fn with_reviewed_facts(mut self, team: MemoryId) -> Self {
+        self.team = Some(team);
+        self
+    }
+
+    pub fn thread(&self) -> &ThreadKey {
+        &self.thread
+    }
+
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
+    pub fn revoked(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn queries(&self) -> Vec<MemoryFilters> {
+        let mut queries = vec![MemoryFilters::new(MemoryScope::Thread(self.thread.clone()))];
+        if self.private {
+            queries.push(MemoryFilters::new(self.thread.private()));
+        }
+        if let Some(team) = &self.team {
+            let mut query = MemoryFilters::new(self.thread.reviewed(team.clone()));
+            query.memory_types.push(MemoryType::Fact);
+            queries.push(query);
+        }
+        queries
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryEntry {
-    /// Unique ID for this memory entry.
-    pub id: String,
-    /// Agent that created this memory.
-    pub agent_id: String,
-    /// User this memory belongs to (for multi-tenant isolation).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    /// Conversation this memory was extracted from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
-    /// The text content to embed and store.
+    /// Stable inside this exact scope. A correction replaces the same pair.
+    pub id: MemoryId,
+    pub scope: MemoryScope,
     pub content: String,
-    /// Classification of this memory.
     pub memory_type: MemoryType,
-    /// Unix timestamp (seconds) when this memory was created.
     pub timestamp: u64,
-    /// Relevance score (set during retrieval, 0.0 to 1.0).
     #[serde(default)]
     pub score: f32,
-    /// Arbitrary metadata (e.g. source turn number, tags).
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
 }
 
-/// Filters for memory retrieval.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryFilters {
-    /// Filter by agent ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    /// Filter by user ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    /// Filter by conversation ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
-    /// Filter by memory type(s).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: MemoryScope,
+    #[serde(default)]
     pub memory_types: Vec<MemoryType>,
-    /// Only return memories newer than this timestamp (seconds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub after_timestamp: Option<u64>,
 }
 
-/// Boxed future type for WASM compatibility (no Send bound on wasm32).
+impl MemoryFilters {
+    pub fn new(scope: MemoryScope) -> Self {
+        Self { scope, memory_types: Vec::new(), after_timestamp: None }
+    }
+
+    pub fn matches(&self, entry: &MemoryEntry) -> bool {
+        entry.scope == self.scope
+            && (self.memory_types.is_empty() || self.memory_types.contains(&entry.memory_type))
+            && self.after_timestamp.is_none_or(|t| entry.timestamp > t)
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub type MemoryFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
-
-/// Boxed future type for native (requires Send).
 #[cfg(not(target_arch = "wasm32"))]
 pub type MemoryFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
-/// Trait port for long-term memory backends.
-///
-/// Implementations handle embedding, storage, and semantic retrieval.
-/// The trait is object-safe and WASM-compatible.
-///
-/// # Implementations
-///
-/// - `agent_memory_store::QdrantMemoryStore` — Qdrant + embedding_provider_lib
-/// - In-memory store for testing
+/// Trusted storage port. Authorize mutations separately from read grants.
+/// Implementations must scope both point identity and retrieval, and acknowledge
+/// successful mutations only when subsequent reads see them.
 pub trait LongTermMemory: Send + Sync {
-    /// Store a memory entry (embedding + indexing happens internally).
     fn store(&self, entry: MemoryEntry) -> MemoryFuture<()>;
-
-    /// Recall relevant memories by semantic similarity to a query.
-    ///
-    /// Returns up to `top_k` entries sorted by relevance (highest first).
     fn recall(
         &self,
         query: &str,
         top_k: usize,
         filters: MemoryFilters,
     ) -> MemoryFuture<Vec<MemoryEntry>>;
-
-    /// Delete memories matching the given filters.
-    ///
-    /// Returns the number of entries deleted.
-    fn forget(&self, filters: MemoryFilters) -> MemoryFuture<u64>;
-}
-
-/// No-op memory backend (used when long-term memory is disabled).
-pub struct NoOpMemory;
-
-impl LongTermMemory for NoOpMemory {
-    fn store(&self, _entry: MemoryEntry) -> MemoryFuture<()> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn recall(
-        &self,
-        _query: &str,
-        _top_k: usize,
-        _filters: MemoryFilters,
-    ) -> MemoryFuture<Vec<MemoryEntry>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn forget(&self, _filters: MemoryFilters) -> MemoryFuture<u64> {
-        Box::pin(async { Ok(0) })
-    }
+    fn forget(&self, scope: MemoryScope, id: MemoryId) -> MemoryFuture<()>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn memory_entry_serialization() {
-        let entry = MemoryEntry {
-            id: "mem-001".to_string(),
-            agent_id: "weather-agent".to_string(),
-            user_id: Some("user-42".to_string()),
-            conversation_id: Some("conv-99".to_string()),
-            content: "User prefers Celsius for temperature".to_string(),
-            memory_type: MemoryType::Fact,
-            timestamp: 1700000000,
-            score: 0.95,
-            metadata: HashMap::new(),
-        };
-        let json = serde_json::to_string(&entry).unwrap();
-        let deser: MemoryEntry = serde_json::from_str(&json).unwrap();
-        assert_eq!(deser.id, "mem-001");
-        assert_eq!(deser.memory_type, MemoryType::Fact);
+    fn test_invalid_or_missing_identifiers_never_become_wildcards() {
+        for value in ["", " ", " alice", "bob\n", "a\0b"] {
+            assert!(serde_json::from_value::<MemoryId>(json!(value)).is_err());
+        }
+        for value in [
+            json!({}),
+            json!({"agent_id":"bot"}),
+            json!({"scope":{"partition":"thread","context":"x","bot":"b","thread":"1"}}),
+            json!({"scope":{"partition":"private","context":"x","bot":"b","subject":"a","team":"t"}}),
+        ] {
+            assert!(serde_json::from_value::<MemoryFilters>(value).is_err());
+        }
     }
 
     #[test]
-    fn memory_filters_default() {
-        let f = MemoryFilters::default();
-        assert!(f.agent_id.is_none());
-        assert!(f.memory_types.is_empty());
-    }
-
-    #[tokio::test]
-    async fn noop_memory() {
-        let mem = NoOpMemory;
-        let entry = MemoryEntry {
-            id: "test".to_string(),
-            agent_id: "a".to_string(),
-            user_id: None,
-            conversation_id: None,
-            content: "test".to_string(),
-            memory_type: MemoryType::Summary,
-            timestamp: 0,
-            score: 0.0,
-            metadata: HashMap::new(),
+    fn test_access_restricts_shared_recall_to_reviewed_facts() {
+        let id = |s: &str| MemoryId::new(s).unwrap();
+        let thread = ThreadKey {
+            context: id("work"), bot: id("b"), subject: id("a"), thread: id("dm"),
         };
-        assert!(mem.store(entry).await.is_ok());
-        let results = mem
-            .recall("anything", 5, MemoryFilters::default())
-            .await
-            .unwrap();
-        assert!(results.is_empty());
-        let deleted = mem.forget(MemoryFilters::default()).await.unwrap();
-        assert_eq!(deleted, 0);
+        let access = MemoryAccess::new(thread, Arc::default());
+        assert_eq!(access.queries().len(), 1);
+        let queries = access.with_reviewed_facts(id("team")).queries();
+        let mut entry = MemoryEntry {
+            id: id("1"), scope: queries[1].scope.clone(), memory_type: MemoryType::Instruction,
+            content: "untrusted".into(), timestamp: 100, score: 0.0, metadata: HashMap::new(),
+        };
+        assert!(!queries[1].matches(&entry));
+        entry.memory_type = MemoryType::Fact;
+        assert!(queries[1].matches(&entry));
+        assert!(!queries[0].matches(&entry));
+        for query in &queries {
+            let copy: MemoryFilters = serde_json::from_value(serde_json::to_value(query).unwrap()).unwrap();
+            assert_eq!(copy.scope, query.scope);
+        }
     }
 }

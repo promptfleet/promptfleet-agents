@@ -1,5 +1,10 @@
 # AI Changelogs
 
+## 2026-12-13 — Keep units and effective dates in hosted search
+
+- Ask for concise primary-source evidence in original units. Distinguish current, future and past terms, preserve discrepancies and avoid guessed conversions.
+- The instructions remain fixed across topics. URL citations still come from provider annotations. Passed 147 client checks and the WASI build. Account-dependent live checks stay opt-in.
+
 ## 2026-12-13 — Isolate public retrieval and bound independent native reads
 
 - `llm_client::hosted_search::WebSearch` accepts a permitted provider, model and wire format. The tested route is direct OpenAI Responses on GPT-5.4 mini (2026-03-17). It uses one hosted call per separately authorized public topic. The encoder has no chat context. The decoder preserves partial evidence, reported requests, source URLs and inline citation ranges.

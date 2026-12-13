@@ -1415,6 +1415,44 @@ impl OpenAIClient {
 }
 
 // ---------------------------------------------------------------------------
+// Streaming request encoding
+// ---------------------------------------------------------------------------
+
+/// Encode a streaming request for a transport that owns authentication,
+/// retries and response accounting. Extensions are caller-supplied provider
+/// parameters and must be approved by the host before calling this function.
+pub fn openai_stream_payload(
+    request: &LlmRequest,
+    format: crate::stream::StreamWireFormat,
+) -> Result<serde_json::Value, LlmError> {
+    use crate::stream::StreamWireFormat;
+    let mut payload = match format {
+        StreamWireFormat::ChatCompletions => {
+            OpenAIClient::validate_multimodal_request(request, ApiMode::Chat)?;
+            let mut payload = OpenAIClient::to_chat_payload(request);
+            payload["stream_options"] = serde_json::json!({ "include_usage": true });
+            payload
+        }
+        StreamWireFormat::Responses => {
+            OpenAIClient::validate_multimodal_request(request, ApiMode::Responses)?;
+            OpenAIClient::to_responses_payload(request)
+        }
+    };
+    payload["stream"] = serde_json::Value::Bool(true);
+    Ok(payload)
+}
+
+impl OpenAIClient {
+    fn stream_target(&self, mode: ApiMode) -> (&str, crate::stream::StreamWireFormat) {
+        use crate::stream::StreamWireFormat;
+        match mode {
+            ApiMode::Chat => (&self.chat_path, StreamWireFormat::ChatCompletions),
+            ApiMode::Responses | ApiMode::Auto => (&self.responses_path, StreamWireFormat::Responses),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Native-only: streaming LLM request
 // ---------------------------------------------------------------------------
 
@@ -1423,8 +1461,7 @@ impl OpenAIClient {
     /// Send a streaming LLM request and return a typed event stream.
     ///
     /// This is the streaming counterpart of [`OpenAIClient::llm`]. It
-    /// injects `"stream": true` and `"stream_options": { "include_usage": true }`
-    /// into the request payload, opens an SSE connection via
+    /// enables streaming, requests usage in Chat Completions, opens SSE via
     /// [`HttpModelClient::post_sse`], and returns a
     /// [`crate::stream::LlmEventStream`] that yields [`crate::stream::StreamEvent`]s
     /// in real-time.
@@ -1468,32 +1505,12 @@ impl OpenAIClient {
         req: LlmRequest,
     ) -> Result<crate::stream::LlmEventStream, LlmError> {
         let mode = self.decide_mode(&req.model);
-        Self::validate_multimodal_request(&req, mode)?;
-        let (path, mut payload) = match mode {
-            ApiMode::Chat => (self.chat_path.as_str(), Self::to_chat_payload(&req)),
-            ApiMode::Responses | ApiMode::Auto => (
-                self.responses_path.as_str(),
-                Self::to_responses_payload(&req),
-            ),
-        };
-
-        // Inject streaming flags
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("stream".to_string(), serde_json::Value::Bool(true));
-            // Request usage stats in the final chunk
-            obj.insert(
-                "stream_options".to_string(),
-                serde_json::json!({ "include_usage": true }),
-            );
-        }
+        let (path, wire_format) = self.stream_target(mode);
+        let payload = openai_stream_payload(&req, wire_format)?;
 
         log::info!("OpenAIClient::llm_stream mode={:?} endpoint={}", mode, path);
 
         let response = self.inner.post_sse(path, payload).await?;
-        let wire_format = match mode {
-            ApiMode::Chat => crate::stream::StreamWireFormat::ChatCompletions,
-            ApiMode::Responses | ApiMode::Auto => crate::stream::StreamWireFormat::Responses,
-        };
 
         Ok(crate::stream::sse_event_stream_with_format(
             response,
@@ -1513,22 +1530,8 @@ impl OpenAIClient {
         req: LlmRequest,
     ) -> Result<crate::stream::LlmEventStream, LlmError> {
         let mode = self.decide_mode(&req.model);
-        Self::validate_multimodal_request(&req, mode)?;
-        let (path, mut payload) = match mode {
-            ApiMode::Chat => (self.chat_path.as_str(), Self::to_chat_payload(&req)),
-            ApiMode::Responses | ApiMode::Auto => (
-                self.responses_path.as_str(),
-                Self::to_responses_payload(&req),
-            ),
-        };
-
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("stream".to_string(), serde_json::Value::Bool(true));
-            obj.insert(
-                "stream_options".to_string(),
-                serde_json::json!({ "include_usage": true }),
-            );
-        }
+        let (path, wire_format) = self.stream_target(mode);
+        let payload = openai_stream_payload(&req, wire_format)?;
 
         log::info!(
             "OpenAIClient::llm_stream (wasm) mode={:?} endpoint={}",
@@ -1537,10 +1540,6 @@ impl OpenAIClient {
         );
 
         let body = self.inner.post_sse_buffered(path, payload).await?;
-        let wire_format = match mode {
-            ApiMode::Chat => crate::stream::StreamWireFormat::ChatCompletions,
-            ApiMode::Responses | ApiMode::Auto => crate::stream::StreamWireFormat::Responses,
-        };
         Ok(crate::stream::sse_event_stream_from_buffer_with_format(
             body,
             wire_format,

@@ -77,8 +77,7 @@ pub enum StreamEvent {
     Done {
         /// Why generation stopped: `"stop"`, `"tool_calls"`, `"length"`, etc.
         finish_reason: Option<String>,
-        /// Token usage stats (only present when `stream_options.include_usage`
-        /// was set in the request)
+        /// Provider-reported usage, when available.
         usage: Option<Usage>,
     },
 
@@ -109,15 +108,14 @@ pub enum StreamWireFormat {
 ///
 /// Feeds raw bytes from the HTTP response body and emits complete
 /// `data:` payloads as strings. Handles line buffering across chunk
-/// boundaries and supports both data-only and typed event consumption.
+/// boundaries. Both read methods consume from the same queue. A stream
+/// never retains a second copy of data that has already been consumed.
 ///
-/// Use [`next_event`] for data-only payloads (OpenAI-compatible) or
-/// [`next_typed_event`] for `(event_type, data)` pairs (Anthropic-compatible).
+/// Use [`Self::next_event`] for data-only payloads (OpenAI-compatible) or
+/// [`Self::next_typed_event`] for `(event_type, data)` pairs (Anthropic-compatible).
 pub struct SseParser {
     /// Accumulated bytes not yet terminated by `\n`
-    buffer: String,
-    /// Complete `data:` payloads ready for consumption (data-only)
-    events: std::collections::VecDeque<String>,
+    buffer: Vec<u8>,
     /// Current `event:` field value, applied to the next `data:` line
     current_event_type: Option<String>,
     /// Complete `(event_type, data)` pairs for providers that use `event:` lines
@@ -127,8 +125,7 @@ pub struct SseParser {
 impl SseParser {
     pub fn new() -> Self {
         Self {
-            buffer: String::new(),
-            events: std::collections::VecDeque::new(),
+            buffer: Vec::new(),
             current_event_type: None,
             typed_events: std::collections::VecDeque::new(),
         }
@@ -136,30 +133,33 @@ impl SseParser {
 
     /// Feed a chunk of bytes from the response body.
     pub fn feed(&mut self, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
-        self.buffer.push_str(&text);
-        self.drain_lines();
+        // Decode only complete lines. Transport boundaries can bisect a
+        // Unicode scalar, a JSON string or the CRLF pair itself.
+        for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if let Some(line) = segment.strip_suffix(b"\n") {
+                self.buffer.extend_from_slice(line);
+                let mut complete = std::mem::take(&mut self.buffer);
+                let text = String::from_utf8_lossy(&complete);
+                self.process_line(text.trim_end_matches('\r'));
+                complete.clear();
+                self.buffer = complete;
+            } else {
+                self.buffer.extend_from_slice(segment);
+            }
+        }
     }
 
-    /// Drain all complete lines from the internal buffer.
-    fn drain_lines(&mut self) {
-        while let Some(newline_pos) = self.buffer.find('\n') {
-            let line = self.buffer[..newline_pos]
-                .trim_end_matches('\r')
-                .to_string();
-            self.buffer = self.buffer[newline_pos + 1..].to_string();
-            self.process_line(&line);
-        }
+    /// The number of bytes waiting for the end of the current line.
+    pub fn pending_bytes(&self) -> usize {
+        self.buffer.len()
     }
 
     /// Process a single SSE line.
     fn process_line(&mut self, line: &str) {
         if let Some(data) = line.strip_prefix("data: ") {
-            self.events.push_back(data.to_string());
             self.typed_events
                 .push_back((self.current_event_type.take(), data.to_string()));
         } else if let Some(data) = line.strip_prefix("data:") {
-            self.events.push_back(data.to_string());
             self.typed_events
                 .push_back((self.current_event_type.take(), data.to_string()));
         } else if let Some(evt) = line.strip_prefix("event: ") {
@@ -174,7 +174,7 @@ impl SseParser {
     /// Returns data-only strings, ignoring `event:` fields.
     /// Use this for OpenAI-compatible streams.
     pub fn next_event(&mut self) -> Option<String> {
-        self.events.pop_front()
+        self.next_typed_event().map(|(_, data)| data)
     }
 
     /// Get the next `(event_type, data)` pair, if available.
@@ -390,21 +390,11 @@ pub(crate) fn parse_responses_chunk(data: &str) -> Result<Vec<StreamEvent>, LlmE
                 }
             }
         }
-        "response.completed" => {
-            let response = json.get("response");
-            let usage = response
-                .and_then(|r| r.get("usage"))
+        "response.completed" | "response.incomplete" => {
+            let usage = json.pointer("/response/usage")
                 .and_then(|u| serde_json::from_value::<Usage>(u.clone()).ok());
-            events.push(StreamEvent::Done {
-                finish_reason: Some("stop".to_string()),
-                usage,
-            });
-        }
-        "response.incomplete" => {
-            events.push(StreamEvent::Done {
-                finish_reason: Some("incomplete".to_string()),
-                usage: None,
-            });
+            let reason = if event_type == "response.completed" { "stop" } else { "incomplete" };
+            events.push(StreamEvent::Done { finish_reason: Some(reason.to_string()), usage });
         }
         "response.failed" | "error" => {
             let message = json
@@ -424,7 +414,9 @@ pub(crate) fn parse_responses_chunk(data: &str) -> Result<Vec<StreamEvent>, LlmE
     Ok(events)
 }
 
-fn parse_stream_chunk(
+/// Decode one SSE data payload. The transport handles the `[DONE]` sentinel
+/// and stream lifetime. Some provider events have no public delta.
+pub fn parse_stream_chunk(
     wire_format: StreamWireFormat,
     data: &str,
 ) -> Result<Vec<StreamEvent>, LlmError> {
@@ -729,8 +721,7 @@ mod tests {
         assert_eq!(data, "{\"type\":\"message_start\"}");
         assert!(p.next_typed_event().is_none());
 
-        // data-only queue still has the same event (independent)
-        assert_eq!(p.next_event(), Some("{\"type\":\"message_start\"}".into()));
+        assert!(p.next_event().is_none());
     }
 
     #[test]
@@ -808,7 +799,7 @@ mod tests {
     #[test]
     fn parse_responses_chunk_maps_completed_usage() {
         let events = parse_responses_chunk(
-            r#"{"type":"response.completed","response":{"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}}"#,
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}"#,
         )
         .expect("responses completed parses");
 

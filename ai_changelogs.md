@@ -1,5 +1,12 @@
 # AI Changelogs
 
+## 2026-12-13 — Preserve text and token counts on streamed Responses
+
+- Exposed `openai_stream_payload` and `stream::parse_stream_chunk` to transports that own authentication and accounting. Native and WASI clients use the same encoder. Only Chat Completions adds `stream_options.include_usage`.
+- Responses counters accept `input_tokens` and `output_tokens`. Preserve provider usage on incomplete output. Host invocation IDs remain local.
+- The parser decodes complete lines so splitting multibyte text at any byte preserves it. Both read methods now consume the same event queue. A reader that needs the event name should use `next_typed_event` and keep that payload. This removes an unbounded second copy of every consumed event.
+- Verified 141 client and 330 selected SDK checks plus both WASI builds. The opt-in provider tests were excluded from this library run.
+
 ## 2026-12-12 — Carry bounded model calls and usage receipts through the engine
 
 ### Summary

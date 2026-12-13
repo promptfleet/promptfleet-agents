@@ -223,7 +223,9 @@ pub struct LlmRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
+    #[serde(alias = "input_tokens")]
     pub prompt_tokens: Option<u32>,
+    #[serde(alias = "output_tokens")]
     pub completion_tokens: Option<u32>,
     pub total_tokens: Option<u32>,
 }

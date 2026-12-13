@@ -56,6 +56,7 @@ pub use client::{LlmClient, LlmClientBuilder, WireFormat};
 pub use error::{LlmError, LlmResult};
 pub use model_client::{ApiMode, ClientCapabilities};
 pub use profile::{ModelCapabilities, ModelConfig, ModelFamily, ModelProfile};
+pub use providers::openai::openai_stream_payload;
 pub use provider::{ChatFuture, ChatStreamFuture, LlmProvider};
 pub use protocol_transport_core::StreamingPolicy;
 pub use stream::{LlmEventStream, SseParser, StreamEvent};

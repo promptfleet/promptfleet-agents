@@ -37,6 +37,8 @@ pub mod interaction_tools;
 #[cfg(feature = "llm-engine")]
 pub mod tool_context;
 pub mod tools;
+#[cfg(all(feature = "llm-engine", not(target_arch = "wasm32")))]
+pub mod read_batch;
 
 // Agent trace events — protocol-agnostic execution trace
 #[cfg(feature = "llm-engine")]

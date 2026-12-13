@@ -16,6 +16,7 @@ indexmap = { workspace = true }
 uuid = { workspace = true }
 log = { workspace = true }
 futures = { workspace = true }
+url = "2"
 
 # Transport abstraction with dual-target (WASM/native) HTTP
 protocol_transport_core = { workspace = true }

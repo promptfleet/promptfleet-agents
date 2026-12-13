@@ -1,5 +1,11 @@
 # AI Changelogs
 
+## 2026-12-13 — Isolate public retrieval and bound independent native reads
+
+- `llm_client::hosted_search::WebSearch` accepts a permitted provider, model and wire format. The tested route is direct OpenAI Responses on GPT-5.4 mini (2026-03-17). It uses one hosted call per separately authorized public topic. The encoder has no chat context. The decoder preserves partial evidence, reported requests, source URLs and inline citation ranges.
+- `agent_sdk::agent::read_batch` checks resource conflicts before dispatch, limits concurrency and returns results in caller order. It drops running and queued reads on interruption, including Stop raised by a synchronous completion. Callers own authorization, remote settlement and the final commit.
+- Verified 147 client and 335 selected SDK checks plus both WASI builds. The native scheduler is limited to the native LLM engine. Live provider tests remain opt-in.
+
 ## 2026-12-13 — Preserve text and token counts on streamed Responses
 
 - Exposed `openai_stream_payload` and `stream::parse_stream_chunk` to transports that own authentication and accounting. Native and WASI clients use the same encoder. Only Chat Completions adds `stream_options.include_usage`.

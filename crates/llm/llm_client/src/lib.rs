@@ -42,6 +42,7 @@
 pub mod auth;
 pub mod client;
 pub mod error;
+pub mod hosted_search;
 pub mod model_client;
 pub(crate) mod multimodal;
 pub mod prepare;

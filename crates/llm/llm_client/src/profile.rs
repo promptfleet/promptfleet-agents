@@ -112,6 +112,20 @@ impl ModelCapabilities {
 /// override for custom deployments.
 const KNOWN_MODELS: &[(&str, ModelCapabilities)] = &[
     // OpenAI
+    // Standard short-context estimates. Usage accounting must price cache
+    // reads, writes and long requests from provider receipts.
+    (
+        "gpt-6-luna",
+        ModelCapabilities {
+            context_window: 1_050_000,
+            max_output_tokens: 128_000,
+            supports_tools: true,
+            supports_vision: true,
+            supports_streaming: true,
+            cost_per_1k_input: Some(0.0001),
+            cost_per_1k_output: Some(0.0005),
+        },
+    ),
     (
         "gpt-4o-mini",
         ModelCapabilities {

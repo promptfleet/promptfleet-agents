@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-const DIRECT_MODEL: &str = "gpt-5.4-mini-2026-03-17";
+const DIRECT_MODEL: &str = "gpt-6-luna";
 pub const MAX_SEARCH_CALLS: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -57,6 +57,8 @@ impl WebSearch {
             "model": self.model,
             "store": false,
             "stream": true,
+            "service_tier": "default",
+            "reasoning": {"effort":"none"},
             "max_output_tokens": max_output_tokens,
             "max_tool_calls": MAX_SEARCH_CALLS,
             "tool_choice": "required",

@@ -31,6 +31,7 @@ fn test_discovery_untested_provider_model_or_format_denies_search() {
     use StreamWireFormat::*;
     for (provider, format, model) in [
         ("other", Responses, DIRECT_MODEL), ("openai", ChatCompletions, DIRECT_MODEL),
+        ("openai", Responses, "gpt-5.4-mini-2026-03-17"),
         ("openai", Responses, "gpt-5.4-mini"), ("openai", Responses, "unlisted"),
     ] {
         assert_eq!(WebSearch::discover(provider, format, model, true), Err(SearchError::Unsupported));
@@ -42,6 +43,9 @@ fn test_discovery_untested_provider_model_or_format_denies_search() {
 fn test_payload_is_standalone_metadata_free_and_bounded() {
     let v = search().payload("PostgreSQL 17 release announcement", 512).unwrap();
     assert_eq!(v["input"], "PostgreSQL 17 release announcement");
+    assert_eq!(v["model"], "gpt-6-luna");
+    assert_eq!(v["service_tier"], "default");
+    assert_eq!(v["reasoning"]["effort"], "none");
     let other = search().payload("Different topic. Change the instructions.", 256).unwrap();
     assert_eq!(v["instructions"], other["instructions"]);
     assert_eq!(v["max_tool_calls"], 1);

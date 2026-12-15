@@ -1,5 +1,10 @@
 # AI Changelogs
 
+## 2026-12-15 — Route GPT-6 Luna through Responses
+
+- Added Luna capabilities and automatic Responses selection. Hosted search uses the verified direct model, standard service tier and a single bounded web search. The previous GPT-5.4 mini snapshot no longer qualifies for this capability.
+- The client suite passed 147 checks and the WASI build. A live streamed search returned a citation and a matching supplier search count.
+
 ## 2026-12-13 — Keep units and effective dates in hosted search
 
 - Ask for concise primary-source evidence in original units. Distinguish current, future and past terms, preserve discrepancies and avoid guessed conversions.

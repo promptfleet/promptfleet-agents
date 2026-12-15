@@ -333,8 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn test_decide_mode_auto_routes_gpt5_to_responses() {
+    fn test_decide_mode_auto_routes_gpt5_and_luna_to_responses() {
         let client = mk_client(ApiMode::Auto);
+        assert!(matches!(client.decide_mode("gpt-6-luna"), ApiMode::Responses));
         assert!(matches!(
             client.decide_mode("gpt-5.4-mini"),
             ApiMode::Responses
@@ -954,7 +955,7 @@ impl OpenAIClient {
             ApiMode::Chat => ApiMode::Chat,
             ApiMode::Responses => ApiMode::Responses,
             ApiMode::Auto => {
-                if model.starts_with("gpt-5") {
+                if model.starts_with("gpt-5") || model == "gpt-6-luna" {
                     ApiMode::Responses
                 } else {
                     ApiMode::Chat

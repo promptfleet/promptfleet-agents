@@ -1,5 +1,10 @@
 # AI Changelogs
 
+## 2026-12-15 — Refresh stream authorization after rate limiting
+
+- The native streaming client now asks its auth provider for fresh headers on every HTTP 429 retry. If authorization fails, the client stops before sending another request. Retry limits and delays stay the same.
+- Both loopback regression tests passed. The full client suite passed 148 checks with six live tests skipped, and the WASI check passed.
+
 ## 2026-12-15 — Route GPT-6 Luna through Responses
 
 - Added Luna capabilities and automatic Responses selection. Hosted search uses the verified direct model, standard service tier and a single bounded web search. The previous GPT-5.4 mini snapshot no longer qualifies for this capability.

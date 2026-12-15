@@ -210,10 +210,11 @@ impl HttpModelClient {
                 )))
             })?;
 
-        let headers = self.make_headers()?;
         let mut rate_limit_retries = 0_u32;
 
         loop {
+            // Retry-After can outlive a short-lived access token.
+            let headers = self.make_headers()?;
             let mut builder = client.post(&url);
             for (key, value) in &headers {
                 builder = builder.header(key.as_str(), value.as_str());
@@ -453,7 +454,7 @@ mod transport_integration_tests {
     use axum::{
         Router,
         extract::State,
-        http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+        http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
         response::Response,
         routing::post,
     };
@@ -509,10 +510,33 @@ mod transport_integration_tests {
         response
     }
 
+    struct AttemptAuth {
+        issued: AtomicUsize,
+        limit: usize,
+    }
+
+    impl AuthProvider for AttemptAuth {
+        fn authorize(&self, headers: &mut HashMap<String, String>) -> Result<(), LlmError> {
+            let attempt = self.issued.fetch_add(1, Ordering::SeqCst);
+            if attempt >= self.limit {
+                return Err(LlmError::Config("authorization expired".into()));
+            }
+            headers.insert("authorization".into(), format!("Bearer attempt-{attempt}"));
+            Ok(())
+        }
+    }
+
     async fn sse_rate_limited_then_ok(
         State(attempts): State<Arc<AtomicUsize>>,
+        headers: HeaderMap,
     ) -> Response<String> {
         let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        let expected = format!("Bearer attempt-{attempt}");
+        if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some(expected.as_str()) {
+            let mut response = Response::new("stale authorization".to_string());
+            *response.status_mut() = StatusCode::UNAUTHORIZED;
+            return response;
+        }
         if attempt < 2 {
             let mut response = Response::new("rate limited".to_string());
             *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
@@ -630,14 +654,22 @@ mod transport_integration_tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_post_sse_retries_429_without_consuming_an_agent_turn() {
+    async fn rate_limited_client(
+        limit: usize,
+    ) -> (HttpModelClient, Arc<AtomicUsize>, JoinHandle<()>) {
         let attempts = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route("/sse-rate-limit", post(sse_rate_limited_then_ok))
             .with_state(attempts.clone());
         let (base_url, server) = spawn_server(app).await;
-        let client = build_client(base_url);
+        let auth = AttemptAuth { issued: AtomicUsize::new(0), limit };
+        let client = HttpModelClient::new(base_url, HashMap::new(), None, Arc::new(auth));
+        (client, attempts, server)
+    }
+
+    #[tokio::test]
+    async fn test_post_sse_retries_429_with_fresh_authorization_each_attempt() {
+        let (client, attempts, server) = rate_limited_client(3).await;
 
         let response = client
             .post_sse("/sse-rate-limit", json!({"stream": true}))
@@ -647,6 +679,17 @@ mod transport_integration_tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_post_sse_retries_429_stop_when_authorization_fails() {
+        let (client, attempts, server) = rate_limited_client(1).await;
+        let result = client
+            .post_sse("/sse-rate-limit", json!({"stream": true}))
+            .await;
+        server.abort();
+        assert!(matches!(result, Err(LlmError::Config(_))));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

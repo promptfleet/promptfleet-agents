@@ -614,6 +614,7 @@ mod tests {
     #[test]
     fn test_to_responses_payload_with_tools() {
         let request = LlmRequest {
+            tool_choice: Some(crate::ToolChoice::Function("fn1".into())),
             model: "gpt-5".to_string(),
             messages: vec![ChatMessage {
                 role: "user".to_string(),
@@ -633,6 +634,9 @@ mod tests {
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["name"], "fn1");
         assert_eq!(tools[0]["strict"], true);
+        assert_eq!(payload["tool_choice"], serde_json::json!({"type":"function","name":"fn1"}));
+        assert_eq!(request.tool_choice.unwrap().to_openai_value(),
+            serde_json::json!({"type":"function","function":{"name":"fn1"}}));
     }
 
     #[test]
@@ -1111,7 +1115,7 @@ impl OpenAIClient {
             obj.insert("tools".to_string(), t);
         }
         if let Some(choice) = &req.tool_choice {
-            obj.insert("tool_choice".to_string(), choice.to_openai_value());
+            obj.insert("tool_choice".to_string(), choice.to_responses_value());
         }
         if let Some(temp) = req.temperature {
             obj.insert("temperature".to_string(), serde_json::Value::from(temp));

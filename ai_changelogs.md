@@ -1,5 +1,10 @@
 # AI Changelogs
 
+## 2026-12-15 — Select a specific tool on Responses
+
+- The OpenAI client now serializes a required function name at the top level of the Responses tool choice. Chat Completions and portable request serialization keep their nested function object.
+- All 142 LLM client library tests passed. The tool regression compares both protocol shapes, and the WASI library check passed.
+
 ## 2026-12-15 — Preserve checkpoint tool semantics
 
 - The agent SDK sends an explicit provider strictness setting for both regular and final turns. The checkpoint envelope allows optional branches and arbitrary event metadata. Structured results still pass through the SDK payload validator.

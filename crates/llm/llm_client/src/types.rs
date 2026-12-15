@@ -10,7 +10,7 @@ pub enum ToolChoice {
 }
 
 impl ToolChoice {
-    /// OpenAI Chat Completions / Responses `tool_choice` JSON.
+    /// Chat Completions and the portable serde representation of `tool_choice`.
     pub fn to_openai_value(&self) -> serde_json::Value {
         match self {
             ToolChoice::Auto => serde_json::Value::String("auto".to_string()),
@@ -20,6 +20,14 @@ impl ToolChoice {
                 "type": "function",
                 "function": { "name": name }
             }),
+        }
+    }
+
+    /// Named tools are flat on the Responses wire, like the tool definitions.
+    pub(crate) fn to_responses_value(&self) -> serde_json::Value {
+        match self {
+            ToolChoice::Function(name) => serde_json::json!({"type": "function", "name": name}),
+            _ => self.to_openai_value(),
         }
     }
 

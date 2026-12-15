@@ -1,5 +1,10 @@
 # AI Changelogs
 
+## 2026-12-15 — Preserve checkpoint tool semantics
+
+- The agent SDK sends an explicit provider strictness setting for both regular and final turns. The checkpoint envelope allows optional branches and arbitrary event metadata. Structured results still pass through the SDK payload validator.
+- All 244 SDK library tests passed with the LLM engine enabled, including the checkpoint regression. The WASI library check passed.
+
 ## 2026-12-15 — Refresh stream authorization after rate limiting
 
 - The native streaming client now asks its auth provider for fresh headers on every HTTP 429 retry. If authorization fails, the client stops before sending another request. Retry limits and delays stay the same.

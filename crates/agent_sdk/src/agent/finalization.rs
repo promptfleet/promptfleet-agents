@@ -30,12 +30,7 @@ pub(super) fn map_task_phase(state: &str) -> Option<TaskPhase> {
 /// Tool schemas exposing only the sentinel finalization tool.
 fn build_finalization_tool_schemas(tools: &ToolRegistry) -> Vec<llm_client::ToolSchema> {
     match tools.get("checkpoint_task") {
-        Some(spec) => vec![llm_client::ToolSchema {
-            name: spec.name.clone(),
-            description: spec.description.clone(),
-            parameters: spec.parameters.clone(),
-            strict: if spec.strict { Some(true) } else { None },
-        }],
+        Some(spec) => vec![spec.llm_schema()],
         None => Vec::new(),
     }
 }

@@ -129,7 +129,9 @@ Use this to set explicit task state, attach artifacts, and provide a status mess
         }),
         parameters: build_checkpoint_schema(checkpoint_env, structured_output),
         kind: ToolKind::Function,
-        strict: true,
+        // Checkpoints have optional branches and arbitrary event metadata.
+        // The SDK validates the structured payload independently on completion.
+        strict: false,
         parallel_ok: false,
         executor: ToolExecutor::Simple(Arc::new(|args| {
             Box::pin(async move {
@@ -139,5 +141,28 @@ Use this to set explicit task state, attach artifacts, and provide a status mess
                 }))
             })
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_checkpoint_with_optional_fields_preserves_payload_validation() {
+        let contract = StructuredOutputContract::new("result", "report", json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        }));
+        let env = CheckpointEnv::default();
+        for output in [None, Some(&contract)] {
+            let tool = checkpoint_tool_spec(&env, output).llm_schema();
+            assert_eq!(tool.strict, Some(false));
+            assert_eq!(tool.parameters["required"], json!([]));
+        }
+        assert!(contract.validate_payload(&json!({"ok": true})).is_ok());
+        assert!(contract.validate_payload(&json!({"ok": "yes"})).is_err());
     }
 }

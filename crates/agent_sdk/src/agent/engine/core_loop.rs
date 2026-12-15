@@ -511,16 +511,7 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
 // =========================================================================
 
 fn build_tool_schemas(tools: &ToolRegistry) -> Vec<ToolSchema> {
-    tools
-        .list()
-        .iter()
-        .map(|t| ToolSchema {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            parameters: t.parameters.clone(),
-            strict: if t.strict { Some(true) } else { None },
-        })
-        .collect()
+    tools.list().into_iter().map(|t| t.llm_schema()).collect()
 }
 
 // ── Context-window management ───────────────────────────────────────────

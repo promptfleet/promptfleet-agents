@@ -122,10 +122,23 @@ pub struct ToolSpec {
     pub description: Option<String>,
     pub parameters: serde_json::Value,
     pub kind: ToolKind,
-    /// Hints
+    /// Ask the provider to enforce a closed schema with all fields required.
     pub strict: bool,
     pub parallel_ok: bool,
     pub executor: ToolExecutor,
+}
+
+#[cfg(feature = "llm-engine")]
+impl ToolSpec {
+    pub(crate) fn llm_schema(&self) -> llm_client::ToolSchema {
+        llm_client::ToolSchema {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
+            // Some providers normalize an omitted setting to strict mode.
+            strict: Some(self.strict),
+        }
+    }
 }
 
 impl std::fmt::Debug for ToolSpec {

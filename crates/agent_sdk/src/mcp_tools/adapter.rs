@@ -9,7 +9,6 @@
 use agent_core::naming::{ToolScope, model_alias};
 use std::sync::Arc;
 
-use crate::agent::tool_context::ToolContext;
 use crate::agent::tools::{ToolExecutor, ToolKind, ToolRegistry, ToolSpec};
 use crate::mcp_tools::config::ToolPolicy;
 use crate::mcp_tools::error::McpToolError;
@@ -19,6 +18,28 @@ use crate::mcp_tools::types::{McpToolDescriptor, McpToolSource};
 pub struct McpToolAdapter;
 
 const PROMPTFLEET_CAPABILITY_GATEWAY_SERVER_ID: &str = "promptfleet.capability_gateway";
+
+/// Keep upstream identifiers together. Dispatch never derives either from the
+/// model-facing alias and never invents request headers in a standalone SDK.
+struct McpBinding {
+    source: Arc<dyn McpToolSource>,
+    server_id: String,
+    tool_name: String,
+}
+
+impl McpBinding {
+    async fn call(
+        &self,
+        args: serde_json::Value,
+        headers: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<serde_json::Value, String> {
+        self.source
+            .call_tool_with_headers(&self.server_id, &self.tool_name, args, headers)
+            .await
+            .map(|r| r.to_json())
+            .map_err(|e| e.to_string())
+    }
+}
 
 impl McpToolAdapter {
     /// Connect to all configured MCP servers, list their tools, and register
@@ -63,8 +84,21 @@ impl McpToolAdapter {
         }
 
         let canonical_name = canonical_tool_name(&tool.server_id, &tool.name);
-        let sid_for_exec = tool.server_id.clone();
-        let tname_for_exec = tool.name.clone();
+        let binding = Arc::new(McpBinding {
+            source,
+            server_id: tool.server_id.clone(),
+            tool_name: tool.name.clone(),
+        });
+        #[cfg(feature = "llm-engine")]
+        let executor = ToolExecutor::WithContext(Arc::new(move |args, context| {
+            let binding = binding.clone();
+            Box::pin(async move { binding.call(args, Some(context.request_headers())).await })
+        }));
+        #[cfg(not(feature = "llm-engine"))]
+        let executor = ToolExecutor::Simple(Arc::new(move |args| {
+            let binding = binding.clone();
+            Box::pin(async move { binding.call(args, None).await })
+        }));
 
         Some(ToolSpec {
             name: canonical_name,
@@ -73,18 +107,7 @@ impl McpToolAdapter {
             kind: ToolKind::Mcp,
             strict: false,
             parallel_ok: true,
-            executor: ToolExecutor::WithContext(Arc::new(move |args, ctx: ToolContext| {
-                let source = source.clone();
-                let sid = sid_for_exec.clone();
-                let tname = tname_for_exec.clone();
-                Box::pin(async move {
-                    source
-                        .call_tool_with_headers(&sid, &tname, args, Some(ctx.request_headers()))
-                        .await
-                        .map(|r| r.to_json())
-                        .map_err(|e| e.to_string())
-                })
-            })),
+            executor,
         })
     }
 }

@@ -16,14 +16,13 @@ type Quote = dyn Fn(&LlmRequest) -> Option<NonZeroU64> + Send + Sync;
 /// that bound at its provider boundary. Never refund from a diagnostic trace.
 #[derive(Clone)]
 pub struct ModelBudget {
-    remaining: u64,
-    ceiling: Arc<Quote>,
+    allowance: Option<(u64, Arc<Quote>)>,
     observer: Option<Arc<Observer>>,
 }
 
 impl std::fmt::Debug for ModelBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelBudget").field("remaining", &self.remaining).finish_non_exhaustive()
+        f.debug_struct("ModelBudget").field("remaining", &self.allowance.as_ref().map(|(remaining, _)| remaining)).finish_non_exhaustive()
     }
 }
 
@@ -32,7 +31,13 @@ impl ModelBudget {
         limit: u64,
         ceiling: impl Fn(&LlmRequest) -> Option<NonZeroU64> + Send + Sync + 'static,
     ) -> Self {
-        Self { remaining: limit, ceiling: Arc::new(ceiling), observer: None }
+        Self { allowance: Some((limit, Arc::new(ceiling))), observer: None }
+    }
+
+    /// Keep the receipt stream when the host reserves each finalized call at
+    /// its own dispatch boundary. No synthetic call count or local balance.
+    pub fn externally_funded() -> Self {
+        Self { allowance: None, observer: None }
     }
 
     /// Send receipts to the owning worker separately from user-facing trace
@@ -49,8 +54,9 @@ impl ModelBudget {
     }
 
     pub(super) fn reserve(&mut self, request: &LlmRequest) -> Result<(), EngineError> {
-        let amount = (self.ceiling)(request).ok_or(EngineError::BudgetLimit)?;
-        self.remaining = self.remaining.checked_sub(amount.get()).ok_or(EngineError::BudgetLimit)?;
+        let Some((remaining, ceiling)) = &mut self.allowance else { return Ok(()); };
+        let amount = ceiling(request).ok_or(EngineError::BudgetLimit)?;
+        *remaining = remaining.checked_sub(amount.get()).ok_or(EngineError::BudgetLimit)?;
         Ok(())
     }
 }

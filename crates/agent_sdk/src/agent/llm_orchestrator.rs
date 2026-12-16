@@ -597,7 +597,7 @@ fn render_runtime_data_parts(message: &agent_core::AgentMessage) -> Option<Strin
 }
 
 /// Convert an `LlmPolicy` to an `EngineConfig`.
-pub(crate) fn policy_to_engine_config(
+pub fn policy_to_engine_config(
     policy: &LlmPolicy,
     request_defaults: Option<&LlmRequestDefaults>,
 ) -> crate::agent::engine::EngineConfig {
@@ -605,6 +605,8 @@ pub(crate) fn policy_to_engine_config(
         model_budget: policy.model_budget.clone(),
         max_turns: policy.max_turns,
         max_tool_calls: policy.max_tool_calls,
+        max_failed_tool_calls: policy.max_failed_tool_calls,
+        max_no_progress_turns: policy.max_no_progress_turns,
         wall_clock_timeout_ms: policy.wall_clock_timeout_ms,
         max_context_tokens: policy.max_context_tokens,
         request_defaults: request_defaults.cloned(),

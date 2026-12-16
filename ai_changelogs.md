@@ -1,5 +1,11 @@
 # AI Changelogs
 
+## 2026-12-16 — Resolve capability access and preserve productive turns
+
+- Hosts use one decision for an application feature, an assigned deployment operation or a published Teammate operation. Account restrictions, personal opt-outs, consent and connection readiness still apply.
+- An external funding owner can receive invocation receipts without imposing a second allowance. The shared policy conversion passes through optional limits on repeated observations and consecutive failures. Trimming retains the current user request and its tool exchanges.
+- The combined core, SDK and client run passed 507 tests with six opt-in cases skipped. Reduced native and WASI checks passed.
+
 ## 2026-12-16 — Recover interrupted native MCP initialization
 
 - HTTP initialization retries transient connection errors and gateway failures within a 12-second budget. Authentication and protocol failures exit immediately. The retry loop covers the handshake only.

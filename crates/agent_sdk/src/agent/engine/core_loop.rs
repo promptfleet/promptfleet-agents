@@ -149,7 +149,12 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
     execution: &mut Execution,
     request_headers: Option<Arc<HashMap<String, String>>>,
 ) -> Result<EngineResult, EngineError> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
     let mut accumulated_text = String::new();
+    let mut consecutive_errors = 0usize;
+    let mut stalled = 0usize;
+    let mut previous = None;
 
     let context = ToolContext::with_headers(
         event_sink.unwrap_or_else(|| Arc::new(|_| {})),
@@ -218,6 +223,8 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
                 tool_calls: Some(tool_call_requests),
                 ..Default::default()
             };
+            let mut observed = config.max_no_progress_turns.map(|_| DefaultHasher::new());
+            let mut progressed = false;
             let request_index = messages.len();
             messages.push(assistant_msg);
 
@@ -383,8 +390,18 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
                     });
                 }
 
+                if let Some(digest) = &mut observed {
+                    // Ignore provider IDs and timing. Hash the post-gate arguments
+                    // and complete observation without retaining another copy.
+                    let call = &messages[request_index].tool_calls.as_ref().expect("tool calls")[position];
+                    call.name.hash(digest);
+                    call.arguments.hash(digest);
+                    tool_result.as_ref().map(|value| &value.output).hash(digest);
+                }
                 match tool_result {
                     Ok(out) => {
+                        consecutive_errors = 0;
+                        progressed = true;
                         // Stop signal: sentinel tool (e.g. checkpoint_task) requested loop exit
                         if out.output.get("__engine_stop").and_then(|v| v.as_bool()) == Some(true) {
                             on_event(AgentTraceEvent::ToolCallCompleted {
@@ -455,6 +472,12 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
                             success: false,
                         });
 
+                        consecutive_errors += 1;
+                        if config.max_failed_tool_calls.is_some_and(|n| consecutive_errors >= n) {
+                            // A rejected proposal is not context for the next invocation.
+                            messages.truncate(request_index);
+                            return Err(EngineError::ToolFailureLimit { count: consecutive_errors });
+                        }
                         let error_result_msg = ChatMessage {
                             role: "tool".to_string(),
                             content: Some(serde_json::json!({"error": parsed_error}).to_string()),
@@ -471,6 +494,16 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
                 turn: turns,
                 finish_reason: turn_result.finish_reason.clone(),
             });
+            if let (Some(digest), Some(limit)) = (observed, config.max_no_progress_turns) {
+                let key = digest.finish();
+                if !progressed || previous == Some(key) {
+                    stalled += 1;
+                    if stalled >= limit { return Err(EngineError::NoProgress { turns: stalled }); }
+                } else {
+                    stalled = 0;
+                }
+                previous = Some(key);
+            }
             continue;
         }
 
@@ -548,6 +581,12 @@ fn project_messages(
             };
             remaining = left;
             keep_from -= 1;
+        }
+        // This estimate may evict older turns, never the active request or
+        // its tool exchanges. The request owner enforces the real input
+        // window and can report an oversized goal before spending anything.
+        if let Some(goal) = messages.iter().rposition(|message| message.role == "user") {
+            keep_from = keep_from.min(goal);
         }
         if keep_from > history_start {
             debug!("context_trim: evicted {} messages", keep_from - history_start);
@@ -727,5 +766,19 @@ fn test_project_messages_counts_guide_without_persisting_it_after_trimming() {
         if let Some(base) = base {
             assert_eq!(checkpoint[0].content.as_deref(), Some(base));
         }
+    }
+}
+
+#[test]
+fn test_estimated_window_too_small_keeps_goal_and_following_tool_exchange() {
+    let mut messages: Vec<_> = ["system", "user", "assistant", "user", "assistant", "tool"]
+        .into_iter().enumerate()
+        .map(|(i, role)| ChatMessage {
+            role: role.into(), content: Some(i.to_string()), ..Default::default()
+        }).collect();
+    let projected = project_messages(&mut messages, "", Some(1), &[]);
+    for rows in [&messages, &projected] {
+        assert_eq!(rows.iter().filter_map(|m| m.content.as_deref()).collect::<Vec<_>>(),
+                   ["0", "3", "4", "5"]);
     }
 }

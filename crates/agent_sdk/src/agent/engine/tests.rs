@@ -1164,6 +1164,44 @@ mod core_loop_tests {
         );
     }
 
+    fn proposed(id: &str, name: &str, value: &str) -> TurnResult {
+        TurnResult {
+            content: String::new(),
+            tool_calls: vec![ToolCallInfo {
+                index: 0, id: id.into(), name: name.into(),
+                arguments_raw: serde_json::json!({"text": value}).to_string(),
+            }],
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rejected_operation_ends_before_resending_its_arguments() {
+        let invoker = MockTurnInvoker::new(vec![proposed("a", "missing", "private")]);
+        let config = EngineConfig { max_failed_tool_calls: Some(1), ..Default::default() };
+        let mut messages = vec![ChatMessage { role: "user".into(), content: Some("act".into()), ..Default::default() }];
+        let result = core_loop::execute(&invoker, "test", &echo_tools(), &config,
+            &mut messages, &|_| {}, None, None, None).await;
+        assert!(matches!(result, Err(EngineError::ToolFailureLimit { count: 1 })));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(invoker.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_changed_observation_resets_stall_but_fresh_call_ids_do_not() {
+        let invoker = MockTurnInvoker::new(vec![
+            proposed("1", "echo", "a"), proposed("2", "echo", "a"),
+            proposed("3", "echo", "b"), proposed("4", "echo", "b"), proposed("5", "echo", "b"),
+        ]);
+        let config = EngineConfig { max_no_progress_turns: Some(2), ..Default::default() };
+        let mut messages = vec![ChatMessage { role: "user".into(), content: Some("act".into()), ..Default::default() }];
+        let result = core_loop::execute(&invoker, "test", &echo_tools(), &config,
+            &mut messages, &|_| {}, None, None, None).await;
+        assert!(matches!(result, Err(EngineError::NoProgress { turns: 2 })));
+        assert_eq!(invoker.requests.lock().unwrap().len(), 5);
+    }
+
     #[tokio::test]
     async fn core_loop_tool_limit_allows_final_synthesis_turn() {
         let invoker = MockTurnInvoker::new(vec![

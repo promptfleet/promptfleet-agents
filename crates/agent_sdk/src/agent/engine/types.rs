@@ -91,10 +91,16 @@ pub struct EngineConfig {
     pub max_turns: Option<usize>,
     /// Maximum total tool calls across all turns. `None` = unlimited.
     pub max_tool_calls: Option<usize>,
+    /// Stop on this many consecutive tool errors, before another request.
+    pub max_failed_tool_calls: Option<usize>,
+    /// Stop after this many consecutive tool turns with only failures or
+    /// unchanged calls and observations. New call IDs do not count as progress.
+    pub max_no_progress_turns: Option<usize>,
     /// Wall-clock timeout in milliseconds. `None` = no timeout.
     pub wall_clock_timeout_ms: Option<u64>,
     /// Token budget for the context window (messages + tools).
-    /// When set, the engine trims message history before each LLM call.
+    /// Soft estimate for trimming prior history. The current user turn is
+    /// indivisible. Enforce hard input limits at the invocation boundary.
     /// `None` = unbounded accumulation.
     pub max_context_tokens: Option<u32>,
     /// Per-request LLM defaults (temperature, max_tokens, model-specific extensions).
@@ -107,6 +113,8 @@ impl Default for EngineConfig {
             model_budget: None,
             max_turns: None,
             max_tool_calls: None,
+            max_failed_tool_calls: None,
+            max_no_progress_turns: None,
             wall_clock_timeout_ms: None,
             max_context_tokens: None,
             request_defaults: None,
@@ -160,6 +168,10 @@ pub enum EngineError {
     TurnLimit { turns: u32 },
     /// The tool-call limit was reached.
     ToolCallLimit { count: usize },
+    /// A configured number of consecutive calls failed.
+    ToolFailureLimit { count: usize },
+    /// A configured number of tool turns offered no new observation.
+    NoProgress { turns: usize },
     /// The wall-clock timeout was exceeded.
     Timeout { elapsed_ms: u64 },
     /// The LLM returned an empty response with no tool calls.
@@ -178,6 +190,8 @@ impl std::fmt::Display for EngineError {
             Self::BudgetLimit => write!(f, "Model budget exhausted or upper bound unavailable"),
             Self::TurnLimit { turns } => write!(f, "Turn limit reached ({})", turns),
             Self::ToolCallLimit { count } => write!(f, "Tool call limit reached ({})", count),
+            Self::ToolFailureLimit { count } => write!(f, "Consecutive tool failures ({count})"),
+            Self::NoProgress { turns } => write!(f, "No new tool observations for {turns} turns"),
             Self::Timeout { elapsed_ms } => write!(f, "Timeout after {}ms", elapsed_ms),
             Self::EmptyResponse => write!(f, "LLM returned empty response"),
             Self::StreamError(msg) => write!(f, "Stream error: {}", msg),
@@ -368,6 +382,8 @@ pub struct ToolEngineBuilder {
     tools: Option<ToolRegistry>,
     max_turns: Option<usize>,
     max_tool_calls: Option<usize>,
+    max_failed_tool_calls: Option<usize>,
+    max_no_progress_turns: Option<usize>,
     wall_clock_timeout_ms: Option<u64>,
     max_context_tokens: Option<u32>,
     request_defaults: Option<LlmRequestDefaults>,
@@ -405,6 +421,16 @@ impl ToolEngineBuilder {
         self
     }
 
+    pub fn max_failed_tool_calls(mut self, n: usize) -> Self {
+        self.max_failed_tool_calls = Some(n);
+        self
+    }
+
+    pub fn max_no_progress_turns(mut self, n: usize) -> Self {
+        self.max_no_progress_turns = Some(n);
+        self
+    }
+
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.wall_clock_timeout_ms = Some(ms);
         self
@@ -428,6 +454,8 @@ impl ToolEngineBuilder {
             model_budget: self.model_budget,
             max_turns: self.max_turns,
             max_tool_calls: self.max_tool_calls,
+            max_failed_tool_calls: self.max_failed_tool_calls,
+            max_no_progress_turns: self.max_no_progress_turns,
             wall_clock_timeout_ms: self.wall_clock_timeout_ms,
             max_context_tokens: self.max_context_tokens,
             request_defaults: self.request_defaults,

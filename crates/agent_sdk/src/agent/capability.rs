@@ -2,7 +2,7 @@
 //! metadata-only. Activation binds reviewed instructions to the exact tools
 //! supplied by the owning host, without calling a skill or a tool handler.
 use super::tools::{ToolExecutor, ToolKind, ToolRegistry, ToolSpec};
-pub use agent_core::capability::{CapabilityPin, CapabilitySpec};
+pub use agent_core::capability::{Access, CapabilityPin, CapabilitySpec, Decision, Offer, Readiness};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 

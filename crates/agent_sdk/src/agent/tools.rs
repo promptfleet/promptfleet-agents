@@ -157,6 +157,8 @@ impl std::fmt::Debug for ToolSpec {
 pub struct ToolRegistry {
     tools: BTreeMap<String, ToolSpec>,
     #[cfg(feature = "llm-engine")]
+    pub(super) bindings: Vec<Arc<super::capability::Binding>>,
+    #[cfg(feature = "llm-engine")]
     gates: Vec<Arc<dyn ToolExecutionGate>>,
 }
 
@@ -172,11 +174,7 @@ impl std::fmt::Debug for ToolRegistry {
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        Self {
-            tools: BTreeMap::new(),
-            #[cfg(feature = "llm-engine")]
-            gates: Vec::new(),
-        }
+        Self::default()
     }
 
     #[cfg(feature = "llm-engine")]
@@ -190,7 +188,13 @@ impl ToolRegistry {
         self.gates = vec![gate];
     }
 
+    /// Explicit host replacement invalidates the entire previous release.
+    /// Use try_register at runtime boundaries that must reject collisions.
     pub fn register(&mut self, tool: ToolSpec) {
+        #[cfg(feature = "llm-engine")]
+        if !self.bindings.is_empty() && self.tools.contains_key(&tool.name) {
+            self.retain(|name| name != tool.name);
+        }
         self.tools.insert(tool.name.clone(), tool);
     }
 
@@ -212,9 +216,26 @@ impl ToolRegistry {
         self.tools.keys().map(String::as_str)
     }
 
-    /// Narrow a registry without rebuilding it or losing execution gates.
+    /// A release is indivisible. Removing any operation also withdraws
+    /// its guide and the rest of that release. Host gates stay in force.
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.tools.retain(|name, _| keep(name));
+        #[cfg(feature = "llm-engine")]
+        self.bindings.retain(|binding| {
+            if binding.operations.iter().all(|op| self.tools.contains_key(op)) {
+                return true;
+            }
+            for op in &binding.operations {
+                self.tools.remove(op);
+            }
+            false
+        });
+    }
+
+    /// Guides in activation order. A guide-only release has no schemas.
+    #[cfg(feature = "llm-engine")]
+    pub fn guides(&self) -> impl Iterator<Item = &str> {
+        self.bindings.iter().map(|b| b.instructions.as_str())
     }
 
     pub fn list(&self) -> Vec<&ToolSpec> {
@@ -226,6 +247,13 @@ impl ToolRegistry {
     pub fn merge(&mut self, other: ToolRegistry) -> Result<(), String> {
         if let Some(name) = other.tools.keys().find(|name| self.tools.contains_key(*name)) {
             return Err(format!("Tool name collision: {name}"));
+        }
+        #[cfg(feature = "llm-engine")]
+        {
+            if other.bindings.iter().any(|b| self.bindings.iter().any(|a| a.pin.id == b.pin.id)) {
+                return Err("Duplicate capability release".into());
+            }
+            self.bindings.extend(other.bindings);
         }
         self.tools.extend(other.tools);
         #[cfg(feature = "llm-engine")]

@@ -439,10 +439,8 @@ impl Agent {
         checkpoint_env.allow_message_response = false;
 
         let mut tools = runtime.tools.clone();
-        tools.register(super::checkpoint::checkpoint_tool_spec(
-            &checkpoint_env,
-            Some(&contract),
-        ));
+        tools.try_register(super::checkpoint::checkpoint_tool_spec(&checkpoint_env, Some(&contract)))
+            .map_err(SdkError::configuration)?;
 
         let mut policy = runtime.policy.clone();
         policy.checkpoint_mode = checkpoint_env.mode;

@@ -534,22 +534,21 @@ pub fn inject_skill_context(messages: &mut Vec<llm_client::ChatMessage>, ctx: &S
         supplement.push_str(&format!("\n\n### Pre-fetched Context\n{}", output));
     }
 
-    if let Some(first) = messages.first_mut() {
-        if first.role == "system" {
-            if let Some(ref content) = first.content {
-                first.content = Some(format!("{}{}", content, supplement));
-                return;
-            }
-        }
-    }
-    messages.insert(
-        0,
-        llm_client::ChatMessage {
+    inject_system_supplement(messages, &supplement);
+}
+
+#[cfg(feature = "llm-engine")]
+pub(crate) fn inject_system_supplement(messages: &mut Vec<llm_client::ChatMessage>, supplement: &str) {
+    if let Some(first) = messages.first_mut().filter(|m| m.role == "system") {
+        let content = first.content.get_or_insert_with(String::new);
+        content.push_str(if content.is_empty() { supplement.trim_start() } else { supplement });
+    } else {
+        messages.insert(0, llm_client::ChatMessage {
             role: "system".into(),
-            content: Some(supplement.trim_start().to_string()),
+            content: Some(supplement.trim_start().to_owned()),
             ..Default::default()
-        },
-    );
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

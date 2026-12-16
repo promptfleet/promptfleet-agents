@@ -136,14 +136,15 @@ impl MessageHandlerManager {
         history_policy_runtime: Arc<dyn HistoryPolicyRuntime>,
     ) -> SdkResult<()> {
         let checkpoint_env = CheckpointEnv::load_optional();
-        tools.register(checkpoint_tool_spec(&checkpoint_env, None));
+        tools.try_register(checkpoint_tool_spec(&checkpoint_env, None))
+            .map_err(SdkError::configuration)?;
 
         // -- Wire read_skill tool from llm_callable skills --
         let skill_registry_arc = Arc::clone(&self.skill_registry);
         if let Some(read_skill_tool) =
             super::skill::build_wired_read_skill_tool(skill_registry_arc.clone())
         {
-            tools.register(read_skill_tool);
+            tools.try_register(read_skill_tool).map_err(SdkError::configuration)?;
             debug!("read_skill tool injected from llm_callable skills");
         }
 

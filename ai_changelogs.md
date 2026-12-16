@@ -1,5 +1,11 @@
 # AI Changelogs
 
+## 2026-12-16 — Scope capability guides to each model request
+
+- The registry carries each guide with its operations. Withdrawing one required operation withdraws the release. A smaller request for a checkpoint receives the previous answer and the base policy without the earlier capability guide.
+- The engine accounts for guides before copying retained history. Registry merges reject duplicate releases and runtime registration rejects a collision with a built-in tool.
+- The Responses reader collects nested assistant text in order and keeps calls separate. The combined core, SDK and client run passed 500 tests. Six opt-in provider tests were skipped. Reduced native and WASI checks passed.
+
 ## 2026-12-16 — Activate a versioned guide and its tools together
 
 - Hosts can inspect a capability descriptor, check the operation grant and activate the selected instructions and tool schemas in one step. A retry can supply the previous binding digest. Activation never invokes handlers.

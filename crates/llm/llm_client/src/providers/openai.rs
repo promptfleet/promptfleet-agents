@@ -913,6 +913,28 @@ mod tests {
     }
 
     #[test]
+    fn test_responses_message_content_collects_only_assistant_text_in_order() {
+        let response = OpenAIClient::normalize_responses_json(serde_json::json!({
+            "output": [
+                {"type": "reasoning", "content": [{"type": "output_text", "text": "hidden"}]},
+                {"type": "message", "role": "user", "content": [{"type": "output_text", "text": "input"}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "one "},
+                    {"type": "other", "text": "ignored"},
+                    {"type": "output_text", "text": "two"}
+                ]},
+                {"type": "function_call", "name": "find", "call_id": "c1", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "."}
+                ]}
+            ]
+        })).unwrap();
+        let message = &response.choices[0].message;
+        assert_eq!(message.content.as_deref(), Some("one two."));
+        assert_eq!(message.tool_calls.as_ref().unwrap()[0].id, "c1");
+    }
+
+    #[test]
     fn test_normalize_responses_json_with_tool_calls() {
         let raw = serde_json::json!({
             "output": [
@@ -1311,24 +1333,34 @@ impl OpenAIClient {
         }
     }
 
-    fn normalize_responses_json(raw: serde_json::Value) -> Result<LlmResponse, LlmError> {
-        let output_text = raw
-            .get("output_text")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .or_else(|| {
-                let mut buf = String::new();
-                if let Some(items) = raw.get("output").and_then(|v| v.as_array()) {
-                    for item in items {
-                        if item.get("type").and_then(|t| t.as_str()) == Some("output_text") {
-                            if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                                buf.push_str(text);
-                            }
-                        }
+    fn responses_text(raw: &serde_json::Value) -> Option<String> {
+        if let Some(text) = raw["output_text"].as_str().filter(|s| !s.is_empty()) {
+            return Some(text.to_owned());
+        }
+        // Raw Responses interleave assistant messages with calls and reasoning.
+        // Read text only at the two supported output positions, never recursively.
+        let mut text = String::new();
+        for item in raw["output"].as_array()? {
+            let parts = match item["type"].as_str() {
+                Some("message") if item["role"] == "assistant" => {
+                    item["content"].as_array().map(Vec::as_slice).unwrap_or_default()
+                }
+                Some("output_text") => std::slice::from_ref(item),
+                _ => continue,
+            };
+            for part in parts {
+                if part["type"] == "output_text" {
+                    if let Some(value) = part["text"].as_str() {
+                        text.push_str(value);
                     }
                 }
-                if buf.is_empty() { None } else { Some(buf) }
-            });
-        let content = output_text;
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn normalize_responses_json(raw: serde_json::Value) -> Result<LlmResponse, LlmError> {
+        let content = Self::responses_text(&raw);
         log::debug!(
             "OpenAIClient::normalize_responses_json content_len={}",
             content.as_ref().map(|s| s.len()).unwrap_or(0)

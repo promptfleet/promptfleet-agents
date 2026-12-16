@@ -14,18 +14,25 @@ pub struct Release<'a> {
     pub instructions: &'a str,
 }
 
+/// Only the registry owns an activated guide. Its lifetime follows the
+/// operations through filtering, merging and assignment handoffs.
+pub(super) struct Binding {
+    pub pin: CapabilityPin,
+    pub operations: Vec<String>,
+    pub instructions: String,
+}
+
 /// One invocation context. Construct a fresh one on a handoff, even when
 /// several steps share a task. An activation never expands a host grant.
 pub struct Activation {
     prompt: String,
     registry: ToolRegistry,
-    pins: BTreeMap<String, CapabilityPin>,
 }
 
 impl Activation {
     /// Base tools and their existing execution gates belong to the caller.
     pub fn new(prompt: String, registry: ToolRegistry) -> Self {
-        Self { prompt, registry, pins: BTreeMap::new() }
+        Self { prompt, registry }
     }
 
     /// Validate host tools before any capability can be added.
@@ -42,7 +49,7 @@ impl Activation {
     }
 
     pub fn pin(&self, id: &str) -> Option<&CapabilityPin> {
-        self.pins.get(id)
+        self.registry.bindings.iter().find(|b| b.pin.id == id).map(|b| &b.pin)
     }
 
     /// Check the current grant and optional prior binding before changing the
@@ -56,7 +63,7 @@ impl Activation {
     ) -> Result<(), String> {
         let spec = release.spec;
         if spec.id.trim().is_empty() || spec.version == 0 || spec.description.trim().is_empty()
-            || release.instructions.trim().is_empty() || self.pins.contains_key(spec.id)
+            || release.instructions.trim().is_empty() || self.pin(spec.id).is_some()
         {
             return Err("Missing or duplicate capability release".into());
         }
@@ -98,16 +105,16 @@ impl Activation {
             return Err("Capability binding changed".into());
         }
 
-        self.registry.merge(pending)?;
-        if !self.prompt.is_empty() {
-            self.prompt.push('\n');
-        }
-        self.prompt.push_str(release.instructions);
-        self.pins.insert(pin.id.clone(), pin);
-        Ok(())
+        pending.bindings.push(std::sync::Arc::new(Binding {
+            pin,
+            operations: schemas.into_keys().collect(),
+            instructions: release.instructions.to_owned(),
+        }));
+        self.registry.merge(pending)
     }
 
-    /// Consume both halves together at the runtime boundary.
+    /// The base prompt stays separate. The engine includes active guides
+    /// only on requests carrying this registry, never in saved history.
     pub fn into_parts(self) -> (String, ToolRegistry) {
         (self.prompt, self.registry)
     }

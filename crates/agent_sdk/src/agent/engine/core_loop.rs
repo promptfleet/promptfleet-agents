@@ -157,20 +157,23 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
         request_headers.unwrap_or_default(),
     );
     let deferred = tools.deferred_calls();
+    let mut guides = String::new();
+    for guide in tools.guides() {
+        guides.push('\n');
+        guides.push_str(guide);
+    }
 
     loop {
         execution.control.check()?;
         // ── Build LLM request ───────────────────────────────────────
         let tool_schemas = build_tool_schemas(tools);
-
-        if let Some(max_tokens) = config.max_context_tokens {
-            let evicted = trim_messages_to_budget(messages, max_tokens, &tool_schemas);
-            if evicted > 0 {
-                on_event(AgentTraceEvent::ContextTrimmed {
-                    evicted_count: evicted as u32,
-                    remaining_count: messages.len() as u32,
-                });
-            }
+        let before = messages.len();
+        let request_messages = project_messages(messages, &guides, config.max_context_tokens, &tool_schemas);
+        if messages.len() < before {
+            on_event(AgentTraceEvent::ContextTrimmed {
+                evicted_count: (before - messages.len()) as u32,
+                remaining_count: messages.len() as u32,
+            });
         }
 
         let mut parallel_ext = serde_json::Map::new();
@@ -181,7 +184,7 @@ pub(crate) async fn run<F: Fn(AgentTraceEvent)>(
 
         let mut request = LlmRequest {
             model: model.to_string(),
-            messages: messages.clone(),
+            messages: request_messages,
             tools: Some(tool_schemas),
             tool_choice: Some(ToolChoice::Auto),
             extensions: Some(parallel_ext),
@@ -516,54 +519,43 @@ fn build_tool_schemas(tools: &ToolRegistry) -> Vec<ToolSchema> {
 
 // ── Context-window management ───────────────────────────────────────────
 
-fn trim_messages_to_budget(
+/// Include guides in this request's context budget without writing them
+/// into history. Count the retained suffix once and clone only what fits.
+fn project_messages(
     messages: &mut Vec<ChatMessage>,
-    max_tokens: u32,
+    guides: &str,
+    max_tokens: Option<u32>,
     tool_schemas: &[ToolSchema],
-) -> usize {
-    let tools_tokens = estimate_tools_tokens_schemas(tool_schemas);
-    let available = max_tokens.saturating_sub(tools_tokens);
-
-    let total = estimate_messages_tokens_chat(messages);
-    if total <= available {
-        return 0;
+) -> Vec<ChatMessage> {
+    let mut request = Vec::new();
+    if let Some(base) = messages.first().filter(|m| m.role == "system") {
+        request.push(base.clone());
+    }
+    let history_start = request.len();
+    if !guides.is_empty() {
+        crate::agent::skill::inject_system_supplement(&mut request, guides);
     }
 
-    let has_system = messages.first().is_some_and(|m| m.role == "system");
-
-    let system_tokens = if has_system {
-        chat_message_as_value_tokens(&messages[0])
-    } else {
-        0
-    };
-
-    let history_budget = available.saturating_sub(system_tokens).saturating_sub(3);
-    let start_idx = if has_system { 1 } else { 0 };
-
-    let mut keep_from = messages.len();
-    let mut used: u32 = 0;
-    for i in (start_idx..messages.len()).rev() {
-        let msg_tokens = chat_message_as_value_tokens(&messages[i]);
-        if used + msg_tokens > history_budget {
-            break;
+    if let Some(limit) = max_tokens {
+        let mut remaining = limit
+            .saturating_sub(estimate_tools_tokens_schemas(tool_schemas))
+            .saturating_sub(request.first().map_or(0, chat_message_as_value_tokens))
+            .saturating_sub(3);
+        let mut keep_from = messages.len();
+        for message in messages[history_start..].iter().rev() {
+            let Some(left) = remaining.checked_sub(chat_message_as_value_tokens(message)) else {
+                break;
+            };
+            remaining = left;
+            keep_from -= 1;
         }
-        used += msg_tokens;
-        keep_from = i;
+        if keep_from > history_start {
+            debug!("context_trim: evicted {} messages", keep_from - history_start);
+            messages.drain(history_start..keep_from);
+        }
     }
-
-    if keep_from <= start_idx {
-        return 0;
-    }
-
-    let evicted = keep_from - start_idx;
-    messages.drain(start_idx..keep_from);
-
-    debug!(
-        "context_trim: evicted {} messages, {} tokens remain (budget={})",
-        evicted, used, available
-    );
-
-    evicted
+    request.extend_from_slice(&messages[history_start..]);
+    request
 }
 
 fn chat_message_as_value_tokens(msg: &ChatMessage) -> u32 {
@@ -591,13 +583,6 @@ fn estimate_msg_tokens(msg: &serde_json::Value) -> u32 {
         }
     }
     tokens
-}
-
-fn estimate_messages_tokens_chat(messages: &[ChatMessage]) -> u32 {
-    3 + messages
-        .iter()
-        .map(chat_message_as_value_tokens)
-        .sum::<u32>()
 }
 
 fn estimate_tools_tokens_schemas(tools: &[ToolSchema]) -> u32 {
@@ -719,5 +704,28 @@ fn merge_raw_defaults(req: &mut LlmRequest, defaults: &LlmRequestDefaults) {
             m.insert(k.clone(), v.clone());
         }
         req.extensions = Some(m);
+    }
+}
+
+#[test]
+fn test_project_messages_counts_guide_without_persisting_it_after_trimming() {
+    let message = |role: &str, content: &str| ChatMessage {
+        role: role.into(), content: Some(content.into()), ..Default::default()
+    };
+    for base in [None, Some("base")] {
+        let mut messages: Vec<_> = base.map(|s| message("system", s)).into_iter().collect();
+        messages.extend([message("assistant", "older"), message("user", "new")]);
+
+        // Both history entries fit without the guide. Only the newest fits with it.
+        let projected = project_messages(&mut messages, "\nread before edit", Some(19), &[]);
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].role, "system");
+        assert_eq!(projected[1].content.as_deref(), Some("new"));
+        let checkpoint = project_messages(&mut messages, "", None, &[]);
+        assert_eq!(checkpoint.len(), 1 + usize::from(base.is_some()));
+        assert_eq!(checkpoint.last().unwrap().content.as_deref(), Some("new"));
+        if let Some(base) = base {
+            assert_eq!(checkpoint[0].content.as_deref(), Some(base));
+        }
     }
 }

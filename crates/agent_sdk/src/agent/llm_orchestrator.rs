@@ -21,6 +21,7 @@ use super::finalization::{build_response_from_finalization_args, run_finalizatio
 
 // ── Other imports ───────────────────────────────────────────────────────
 use crate::agent::history_policy::HistoryPolicyRuntime;
+use crate::agent::skill::inject_system_supplement;
 use crate::agent::tools::ToolRegistry;
 use crate::agent::{MessageContext, TaskContext};
 use crate::agent::{Response, RuntimeResponse, TaskOpts};
@@ -374,26 +375,6 @@ pub(crate) fn run_tools_loop_agnostic_with_cancel_and_history_runtime(
 // =========================================================================
 // Runtime helpers: message building + config conversion
 // =========================================================================
-
-/// Append text to the system message (or create one if absent).
-fn inject_system_supplement(messages: &mut Vec<llm_client::ChatMessage>, supplement: &str) {
-    if let Some(first) = messages.first_mut() {
-        if first.role == "system" {
-            if let Some(ref content) = first.content {
-                first.content = Some(format!("{}{}", content, supplement));
-                return;
-            }
-        }
-    }
-    messages.insert(
-        0,
-        llm_client::ChatMessage {
-            role: "system".into(),
-            content: Some(supplement.trim_start().to_string()),
-            ..Default::default()
-        },
-    );
-}
 
 /// Build provider messages from runtime-first `MessageContext` and `TaskContext`.
 pub(crate) fn build_runtime_messages(
@@ -794,8 +775,15 @@ pub(crate) async fn execute_runtime(
                 )
                 .await
             } else if policy.finalize_required {
-                // Policy requires structured finalization — force a checkpoint turn
-                let post = "Model returned text without calling checkpoint_task; produce a structured checkpoint_task response.";
+                // The engine returns the answer separately from tool history.
+                // Keep it as assistant content so the checkpoint can preserve
+                // the answer and its citations without repeating any work.
+                messages.push(llm_client::ChatMessage {
+                    role: "assistant".into(),
+                    content: Some(text.clone()),
+                    ..Default::default()
+                });
+                let post = "Record the assistant's answer and citations in checkpoint_task.";
                 if let Ok(args) = run_finalization_turn(
                     &mut execution,
                     &invoker,
@@ -1019,30 +1007,30 @@ mod adapter_compat_tests {
 
     struct MockRequestInvoker {
         responses: Mutex<VecDeque<Result<llm_client::LlmResponse, String>>>,
-        calls: AtomicUsize,
+        requests: Mutex<Vec<llm_client::LlmRequest>>,
     }
 
     impl MockRequestInvoker {
         fn new(responses: Vec<Result<llm_client::LlmResponse, String>>) -> Self {
             Self {
                 responses: Mutex::new(responses.into()),
-                calls: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
             }
         }
 
         fn call_count(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
+            self.requests.lock().unwrap().len()
         }
     }
 
     impl LlmInvoker for MockRequestInvoker {
         fn request(
             &self,
-            _req: llm_client::LlmRequest,
+            req: llm_client::LlmRequest,
         ) -> std::pin::Pin<
             Box<dyn core::future::Future<Output = Result<llm_client::LlmResponse, String>> + Send>,
         > {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.requests.lock().unwrap().push(req);
             let next = self
                 .responses
                 .lock()
@@ -1225,7 +1213,7 @@ mod adapter_compat_tests {
                     "task_patch": {"state":"completed"}, "respond":{"kind":"task"}
                 })))),
             ]));
-            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::new(AtomicUsize::new(0));
             let sink = count.clone();
             let budget = ModelBudget::new(limit, |_| NonZeroU64::new(1)).with_receipts(move |_| {
                 sink.fetch_add(1, Ordering::SeqCst);
@@ -1261,14 +1249,28 @@ mod adapter_compat_tests {
         ]));
         let llm: Arc<dyn LlmInvoker> = invoker.clone();
 
+        use crate::agent::capability::{Activation, CapabilitySpec, Release};
+
+        let tools = checkpoint_tools();
+        let mut lookup = tools.get("checkpoint_task").unwrap().clone();
+        lookup.name = "lookup".into();
+        let mut activation = Activation::new("base".to_owned(), tools);
+        let release = Release {
+            spec: CapabilitySpec {
+                id: "research", version: 1, description: "Find a source.", operations: &["lookup"],
+            },
+            instructions: "Use lookup for public facts.",
+        };
+        activation.activate(release, &["lookup"], vec![lookup], None).unwrap();
+        let (base, registry) = activation.into_parts();
         let result = crate::a2a::execute_a2a(
             llm,
             "gpt-5",
-            &checkpoint_tools(),
+            &registry,
             &LlmPolicy::default(),
             &test_msg_ctx("summarize"),
             None,
-            None,
+            Some(&base),
             None,
             None,
             None,
@@ -1286,11 +1288,14 @@ mod adapter_compat_tests {
             }
             other => panic!("expected Task response, got {:?}", other),
         }
-        assert_eq!(
-            invoker.call_count(),
-            2,
-            "should run one extra checkpoint turn"
-        );
+        let requests = invoker.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].messages[0].content.as_deref(), Some("base\nUse lookup for public facts."));
+        assert_eq!(requests[0].tools.as_ref().unwrap().len(), 2);
+        assert_eq!(requests[1].messages[0].content.as_deref(), Some("base"));
+        assert_eq!(requests[1].tools.as_ref().unwrap().len(), 1);
+        let draft = requests[1].messages.iter().find(|m| m.role == "assistant").unwrap();
+        assert_eq!(draft.content.as_deref(), Some("plain text that should be superseded"));
     }
 
     #[tokio::test]

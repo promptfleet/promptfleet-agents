@@ -69,7 +69,8 @@ fn test_pinned_activation_requires_same_contract_and_fresh_permission() {
     reordered.reverse();
     retry.activate(EDIT, allowed, reordered, pin).unwrap();
     let (prompt, registry) = retry.into_parts();
-    assert_eq!(prompt, format!("base\n{}", EDIT.instructions));
+    assert_eq!(prompt, "base");
+    assert_eq!(registry.guides().collect::<Vec<_>>(), [EDIT.instructions]);
     assert_eq!(registry.len(), 2);
 }
 
@@ -112,12 +113,29 @@ async fn test_activation_and_filtering_keep_the_host_gate_on_new_tools() {
     let mut run = Activation::new(String::new(), registry);
     run.activate(EDIT, EDIT.spec.operations, tools(), None).unwrap();
     let (_, mut registry) = run.into_parts();
+    registry.try_register(tool("extra")).unwrap();
+    registry.retain(|name| name != "extra");
     assert_eq!(registry.names().collect::<Vec<_>>(), ["edit_block", "read_block"]);
-    registry.retain(|name| name == "read_block");
-    assert_eq!(registry.names().collect::<Vec<_>>(), ["read_block"]);
+    assert_eq!(registry.guides().count(), 1);
     let op = registry.get("read_block").unwrap();
     let dispatch = registry.prepare(op, json!({"id":"a"}), ToolContext::default()).await;
     assert!(matches!(dispatch, Err(reason) if reason.contains("revoked")));
+}
+
+#[test]
+fn test_narrowing_a_release_withdraws_all_its_operations_and_guide() {
+    let mut run = Activation::from_tools("base".into(), [tool("other")]).unwrap();
+    run.activate(EDIT, EDIT.spec.operations, tools(), None).unwrap();
+    let (_, registry) = run.into_parts();
+    let mut narrower = registry.clone();
+    narrower.retain(|name| name != "edit_block");
+    assert_eq!(narrower.names().collect::<Vec<_>>(), ["other"]);
+    assert_eq!(narrower.guides().count(), 0);
+    assert_eq!(registry.guides().count(), 1);
+    let mut replaced = registry;
+    replaced.register(tool("read_block"));
+    assert_eq!(replaced.names().collect::<Vec<_>>(), ["other", "read_block"]);
+    assert_eq!(replaced.guides().count(), 0);
 }
 
 #[test]
@@ -137,6 +155,12 @@ fn test_skill_only_release_grants_no_tools_and_cannot_rebind_its_identity() {
     duplicate.spec.version += 1;
     assert!(run.activate(duplicate, &[], vec![], None).is_err());
     let (prompt, registry) = run.into_parts();
-    assert_eq!(prompt, "base\nUse the supplied text only.");
+    assert_eq!(prompt, "base");
+    assert_eq!(registry.guides().collect::<Vec<_>>(), [instructions.instructions]);
+    let mut other = registry.clone();
+    other.try_register(tool("side_effect")).unwrap();
+    let mut merged = registry.clone();
+    assert!(merged.merge(other).is_err());
+    assert!(merged.get("side_effect").is_none());
     assert!(registry.is_empty());
 }

@@ -159,7 +159,7 @@ mod e2e {
 
         assert!(!registry.is_empty(), "registry should have tools");
 
-        // Find the search tool (should be mcp.tavily.<search_tool_name>)
+        // Find the search tool (plugin__tavily__<search_tool_name>)
         let search_name = registry
             .list()
             .iter()

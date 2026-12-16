@@ -3,13 +3,10 @@
 //! Converts MCP tool definitions from external servers into [`ToolSpec`] entries
 //! that can be registered in a [`ToolRegistry`] and used by the LLM orchestrator.
 //!
-//! Tool naming convention: `mcp_<server_id>_<tool_name>`.
-//! PromptFleet capability gateway tools are already globally scoped by the
-//! gateway, so they keep their server-provided names.
-//!
-//! Underscores are used as separators (not dots) because LLM providers
-//! like OpenAI restrict tool names to `^[a-zA-Z0-9_-]+$`.
+//! Models see scoped aliases. Policies and server calls always use the names
+//! advertised by MCP, including the permission keys of the capability gateway.
 
+use agent_core::naming::{ToolScope, model_alias};
 use std::sync::Arc;
 
 use crate::agent::tool_context::ToolContext;
@@ -27,22 +24,12 @@ impl McpToolAdapter {
     /// Connect to all configured MCP servers, list their tools, and register
     /// them in the given [`ToolRegistry`].
     ///
-    /// Each tool is registered as `mcp.<server_id>.<tool_name>` with an async
-    /// executor that calls the MCP server via the provided source.
+    /// Reject the whole batch if any visible name is already in use.
     pub async fn register_mcp_tools(
         registry: &mut ToolRegistry,
         source: Arc<dyn McpToolSource>,
     ) -> Result<(), McpToolError> {
-        let tools = source.list_all_tools().await?;
-
-        for tool in &tools {
-            let spec = Self::tool_to_spec(source.clone(), tool, &ToolPolicy::default());
-            if let Some(spec) = spec {
-                registry.register(spec);
-            }
-        }
-
-        Ok(())
+        Self::register_mcp_tools_with_policy(registry, source, &Default::default()).await
     }
 
     /// Connect and register with a per-server tool policy.
@@ -51,17 +38,15 @@ impl McpToolAdapter {
         source: Arc<dyn McpToolSource>,
         policies: &std::collections::HashMap<String, ToolPolicy>,
     ) -> Result<(), McpToolError> {
-        let tools = source.list_all_tools().await?;
-
-        for tool in &tools {
-            let policy = policies.get(&tool.server_id).cloned().unwrap_or_default();
-            let spec = Self::tool_to_spec(source.clone(), tool, &policy);
-            if let Some(spec) = spec {
-                registry.register(spec);
+        let mut pending = ToolRegistry::new();
+        let default_policy = ToolPolicy::default();
+        for tool in source.list_all_tools().await? {
+            let policy = policies.get(&tool.server_id).unwrap_or(&default_policy);
+            if let Some(spec) = Self::tool_to_spec(source.clone(), &tool, policy) {
+                pending.try_register(spec).map_err(McpToolError::ConfigError)?;
             }
         }
-
-        Ok(())
+        registry.merge(pending).map_err(McpToolError::ConfigError)
     }
 
     /// Convert a single MCP tool descriptor into a ToolSpec.
@@ -77,15 +62,9 @@ impl McpToolAdapter {
             return None;
         }
 
-        let server_id = tool.server_id.clone();
-        let tool_name = tool.name.clone();
-        // OpenAI requires tool names to match ^[a-zA-Z0-9_-]+$, so use
-        // underscores instead of dots as separators.
-        let canonical_name = canonical_tool_name(&server_id, &tool_name);
-
-        let source_for_exec = source.clone();
-        let sid_for_exec = server_id.clone();
-        let tname_for_exec = tool_name.clone();
+        let canonical_name = canonical_tool_name(&tool.server_id, &tool.name);
+        let sid_for_exec = tool.server_id.clone();
+        let tname_for_exec = tool.name.clone();
 
         Some(ToolSpec {
             name: canonical_name,
@@ -95,7 +74,7 @@ impl McpToolAdapter {
             strict: false,
             parallel_ok: true,
             executor: ToolExecutor::WithContext(Arc::new(move |args, ctx: ToolContext| {
-                let source = source_for_exec.clone();
+                let source = source.clone();
                 let sid = sid_for_exec.clone();
                 let tname = tname_for_exec.clone();
                 Box::pin(async move {
@@ -112,9 +91,11 @@ impl McpToolAdapter {
 
 fn canonical_tool_name(server_id: &str, tool_name: &str) -> String {
     if server_id == PROMPTFLEET_CAPABILITY_GATEWAY_SERVER_ID {
-        return tool_name.to_string();
+        if let Some((connector, capability)) = tool_name.split_once("__") {
+            return model_alias(ToolScope::App, connector, capability);
+        }
     }
-    format!("mcp_{}_{}", server_id, tool_name)
+    model_alias(ToolScope::Plugin, server_id, tool_name)
 }
 
 #[cfg(test)]
@@ -144,13 +125,15 @@ mod tests {
 
         async fn call_tool(
             &self,
-            _server_id: &str,
-            _tool_name: &str,
+            server_id: &str,
+            tool_name: &str,
             args: serde_json::Value,
         ) -> Result<McpCallResult, McpToolError> {
             Ok(McpCallResult {
                 content: vec![McpContent::Text(
-                    serde_json::json!({ "echo": args }).to_string(),
+                    serde_json::json!({
+                        "server_id": server_id, "tool_name": tool_name, "echo": args
+                    }).to_string(),
                 )],
                 is_error: false,
             })
@@ -201,10 +184,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(registry.len(), 2);
-        assert!(registry.get("mcp_tavily_search").is_some());
-        assert!(registry.get("mcp_tavily_extract").is_some());
+        assert!(registry.get("plugin__tavily__search").is_some());
+        assert!(registry.get("plugin__tavily__extract").is_some());
 
-        let search = registry.get("mcp_tavily_search").unwrap();
+        let search = registry.get("plugin__tavily__search").unwrap();
         assert_eq!(search.description.as_deref(), Some("Search the web"));
         assert_eq!(search.kind, ToolKind::Mcp);
     }
@@ -243,44 +226,90 @@ mod tests {
             .unwrap();
 
         assert_eq!(registry.len(), 1);
-        assert!(registry.get("mcp_test_allowed").is_some());
-        assert!(registry.get("mcp_test_denied").is_none());
+        assert!(registry.get("plugin__test__allowed").is_some());
+        assert!(registry.get("plugin__test__denied").is_none());
+    }
+
+    fn source(server_id: &str, names: &[&str]) -> Arc<dyn McpToolSource> {
+        Arc::new(MockMcpSource {
+            tools: names
+                .iter()
+                .map(|name| McpToolDescriptor {
+                    server_id: server_id.into(),
+                    name: (*name).into(),
+                    description: None,
+                    input_schema: serde_json::json!({}),
+                })
+                .collect(),
+        })
     }
 
     #[tokio::test]
-    async fn mcp_tool_execution() {
-        let source = Arc::new(MockMcpSource {
-            tools: vec![McpToolDescriptor {
-                server_id: "mock".into(),
-                name: "echo".into(),
-                description: None,
-                input_schema: serde_json::json!({}),
-            }],
-        });
-
-        let mut registry = ToolRegistry::new();
-        McpToolAdapter::register_mcp_tools(&mut registry, source)
+    async fn test_mcp_aliases_preserve_policy_and_call_the_exact_original_tool() {
+        let gateway = PROMPTFLEET_CAPABILITY_GATEWAY_SERVER_ID;
+        let key = "toolconn_01ksh73kkw204at2rtvw7bv2s4__tavily_search";
+        for (server, name, alias) in [
+            (gateway, key, format!("app__{key}")),
+            (
+                "Provider.One",
+                "Get.notes",
+                "plugin__provider_one__get_notes_9b1f68d73d84c892".to_string(),
+            ),
+        ] {
+            let policies = std::collections::HashMap::from([(
+                server.to_string(),
+                ToolPolicy { expose: vec![name.into()], deny: vec![] },
+            )]);
+            let mut registry = ToolRegistry::new();
+            McpToolAdapter::register_mcp_tools_with_policy(
+                &mut registry,
+                source(server, &[name, "get_notes"]),
+                &policies,
+            )
             .await
             .unwrap();
 
-        let result = registry
-            .execute("mcp_mock_echo", serde_json::json!({ "hello": "world" }))
-            .await
-            .unwrap();
-
-        assert_eq!(result.name, "mcp_mock_echo");
-        // The mock returns {"echo": args}
-        assert_eq!(result.output["echo"]["hello"], "world");
+            assert_eq!(registry.len(), 1);
+            let result = registry
+                .execute(&alias, serde_json::json!({ "hello": "world" }))
+                .await
+                .unwrap();
+            assert_eq!(result.name, alias);
+            assert_eq!(result.output["server_id"], server);
+            assert_eq!(result.output["tool_name"], name);
+            assert_eq!(result.output["echo"]["hello"], "world");
+        }
     }
 
-    #[test]
-    fn capability_gateway_tools_keep_gateway_names() {
-        assert_eq!(
-            canonical_tool_name(
-                PROMPTFLEET_CAPABILITY_GATEWAY_SERVER_ID,
-                "toolconn_01ksh73kkw204at2rtvw7bv2s4__tavily_search"
-            ),
-            "toolconn_01ksh73kkw204at2rtvw7bv2s4__tavily_search"
-        );
+    #[tokio::test]
+    async fn test_mcp_alias_collision_rejects_the_entire_batch() {
+        // A server may publish a literal name matching a different tool's alias.
+        let generated = canonical_tool_name("docs", "get.notes");
+        let literal = generated.strip_prefix("plugin__docs__").unwrap();
+        let mut registry = ToolRegistry::new();
+        let err = McpToolAdapter::register_mcp_tools(
+            &mut registry,
+            source("docs", &["other", "get.notes", literal]),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, McpToolError::ConfigError(_)));
+        assert!(registry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_registration_preserves_existing_registry_on_conflict() {
+        let mut registry = ToolRegistry::new();
+        McpToolAdapter::register_mcp_tools(&mut registry, source("docs", &["read"]))
+            .await
+            .unwrap();
+        let err = McpToolAdapter::register_mcp_tools(
+            &mut registry,
+            source("docs", &["edit", "read"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, McpToolError::ConfigError(_)));
+        assert_eq!(registry.names().collect::<Vec<_>>(), ["plugin__docs__read"]);
     }
 }

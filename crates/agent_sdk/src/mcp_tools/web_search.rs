@@ -164,19 +164,20 @@ pub trait WebSearchProvider: Send + Sync {
 // Tool category classification (shared with runtime)
 // ---------------------------------------------------------------------------
 
-/// Classify a tool into a behaviour category based on its name.
-///
-/// This is the canonical classification function used by both the SDK and
-/// the studio runtime to assign `category` fields to tool events.
+/// Hint for event display only. Match operation words, so a provider name or
+/// a research skill cannot turn an unrelated tool into a search event.
 pub fn tool_category(tool_name: &str) -> &'static str {
-    let lower = tool_name.to_lowercase();
-    if lower.contains("search") {
-        "web_search"
-    } else if lower.contains("extract") || lower.contains("crawl") || lower.contains("scrape") {
-        "web_extract"
-    } else {
-        "generic"
+    let operation = tool_name.rsplit("__").next().unwrap_or_default();
+    let mut category = "generic";
+    for word in operation.split(['_', '-', '.']) {
+        if word.eq_ignore_ascii_case("search") {
+            return "web_search";
+        }
+        if ["extract", "crawl", "scrape"].iter().any(|op| word.eq_ignore_ascii_case(op)) {
+            category = "web_extract";
+        }
     }
+    category
 }
 
 #[cfg(test)]
@@ -186,18 +187,20 @@ mod tests {
     #[test]
     fn test_tool_category_classification() {
         // Web search providers
-        assert_eq!(tool_category("mcp_tavily_tavily_search"), "web_search");
-        assert_eq!(tool_category("mcp_exa_search"), "web_search");
-        assert_eq!(tool_category("mcp_brave_web_search"), "web_search");
+        assert_eq!(tool_category("plugin__tavily__tavily_search"), "web_search");
+        assert_eq!(tool_category("plugin__exa__search"), "web_search");
+        assert_eq!(tool_category("plugin__brave__web_search"), "web_search");
         assert_eq!(tool_category("web_search"), "web_search");
 
         // Web extract providers
-        assert_eq!(tool_category("mcp_tavily_tavily_extract"), "web_extract");
-        assert_eq!(tool_category("mcp_firecrawl_crawl"), "web_extract");
+        assert_eq!(tool_category("plugin__tavily__tavily_extract"), "web_extract");
+        assert_eq!(tool_category("plugin__firecrawl__crawl"), "web_extract");
         assert_eq!(tool_category("scrape_page"), "web_extract");
 
         // Generic tools
-        assert_eq!(tool_category("mcp_postgres_query"), "generic");
+        assert_eq!(tool_category("plugin__postgres__query"), "generic");
+        assert_eq!(tool_category("plugin__search__save_file"), "generic");
+        assert_eq!(tool_category("pf__web__research"), "generic");
         assert_eq!(tool_category("get_weather"), "generic");
         assert_eq!(tool_category("calculate"), "generic");
     }

@@ -39,7 +39,36 @@ use crate::mcp_tools::error::McpToolError;
 #[derive(Debug, Deserialize)]
 pub struct McpServersConfig {
     /// Map of server_id → server entry
+    #[serde(deserialize_with = "unique_servers")]
     pub mcp_servers: HashMap<String, McpServerEntry>,
+}
+
+// A plain HashMap silently replaces a repeated id, including its endpoint and
+// tool policy. Detect duplicates before either server can be used.
+fn unique_servers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, McpServerEntry>, D::Error> {
+    struct Servers;
+
+    impl<'de> serde::de::Visitor<'de> for Servers {
+        type Value = HashMap<String, McpServerEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a map of unique MCP server ids")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut servers = HashMap::new();
+            while let Some((id, server)) = map.next_entry::<String, McpServerEntry>()? {
+                if servers.insert(id, server).is_some() {
+                    return Err(serde::de::Error::custom("Duplicate MCP server id"));
+                }
+            }
+            Ok(servers)
+        }
+    }
+
+    deserializer.deserialize_map(Servers)
 }
 
 /// A single MCP server entry.
@@ -211,6 +240,16 @@ pub fn resolve_env_vars_in_value(value: serde_json::Value) -> serde_json::Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mcp_config_duplicate_server_ids_reject_policy_replacement() {
+        let config = r#"{"mcp_servers": {
+            "docs": {"tool_policy": {"expose": ["read"]}},
+            "docs": {"url": "https://other.example.com"}
+        }}"#;
+        let error = McpServersConfig::from_json(config).unwrap_err();
+        assert!(error.to_string().contains("Duplicate MCP server id"));
+    }
 
     #[test]
     fn parse_stdio_config() {

@@ -11,7 +11,7 @@
 //! let source = NativeMcpBackend::connect(&config).await?;
 //! let mut tools = crate::agent::tools::ToolRegistry::new();
 //! McpToolAdapter::register_mcp_tools(&mut tools, Arc::new(source)).await?;
-//! // tools now contains mcp.<server_id>.<tool_name> entries
+//! // tools now contains scoped plugin__<server>__<operation> aliases
 //! ```
 //!
 //! ## Inbound (agent as MCP server) — interface only

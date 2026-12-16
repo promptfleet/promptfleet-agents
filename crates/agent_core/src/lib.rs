@@ -8,7 +8,7 @@
 //!
 //! ## Design Principles
 //!
-//! - **Zero protocol dependencies**: only `serde` + `serde_json`
+//! - **Zero protocol dependencies**
 //! - **Minimal surface**: just the types every consumer needs
 //! - **Conversion-friendly**: types designed for cheap `From`/`Into` mapping
 //! - **WASM-compatible**: no I/O, no async, no platform-specific code
@@ -34,6 +34,7 @@
 
 pub mod capability;
 mod message;
+pub mod naming;
 mod task;
 
 pub use message::*;

@@ -1,0 +1,117 @@
+//! Assemble one assignment from host-selected capabilities. Discovery is
+//! metadata-only. Activation binds reviewed instructions to the exact tools
+//! supplied by the owning host, without calling a skill or a tool handler.
+use super::tools::{ToolExecutor, ToolKind, ToolRegistry, ToolSpec};
+pub use agent_core::capability::{CapabilityPin, CapabilitySpec};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// The guide and operation contract ship as a single versioned release.
+/// A guide can be reused by several releases with different operations.
+#[derive(Clone, Copy)]
+pub struct Release<'a> {
+    pub spec: CapabilitySpec<'a>,
+    pub instructions: &'a str,
+}
+
+/// One invocation context. Construct a fresh one on a handoff, even when
+/// several steps share a task. An activation never expands a host grant.
+pub struct Activation {
+    prompt: String,
+    registry: ToolRegistry,
+    pins: BTreeMap<String, CapabilityPin>,
+}
+
+impl Activation {
+    /// Base tools and their existing execution gates belong to the caller.
+    pub fn new(prompt: String, registry: ToolRegistry) -> Self {
+        Self { prompt, registry, pins: BTreeMap::new() }
+    }
+
+    /// Validate host tools before any capability can be added.
+    pub fn from_tools(prompt: String, tools: impl IntoIterator<Item = ToolSpec>) -> Result<Self, String> {
+        let mut registry = ToolRegistry::new();
+        for tool in tools {
+            registry.try_register(tool)?;
+        }
+        Ok(Self::new(prompt, registry))
+    }
+
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.registry
+    }
+
+    pub fn pin(&self, id: &str) -> Option<&CapabilityPin> {
+        self.pins.get(id)
+    }
+
+    /// Check the current grant and optional prior binding before changing the
+    /// prompt or registry. Adding the same operation twice is always an error.
+    pub fn activate(
+        &mut self,
+        release: Release<'_>,
+        allowed: &[&str],
+        tools: Vec<ToolSpec>,
+        expected: Option<&CapabilityPin>,
+    ) -> Result<(), String> {
+        let spec = release.spec;
+        if spec.id.trim().is_empty() || spec.version == 0 || spec.description.trim().is_empty()
+            || release.instructions.trim().is_empty() || self.pins.contains_key(spec.id)
+        {
+            return Err("Missing or duplicate capability release".into());
+        }
+        if !spec.available(allowed) {
+            return Err("Capability outside the current grant".into());
+        }
+
+        // Match by name, never by position. The guide cannot claim a tool
+        // supplied by another release or smuggle an unrelated extra tool.
+        let mut pending = ToolRegistry::new();
+        let mut schemas = BTreeMap::new();
+        for tool in tools {
+            if tool.name.trim().is_empty() || !spec.operations.contains(&tool.name.as_str())
+                || !tool.parameters.is_object() || matches!(tool.kind, ToolKind::Skill | ToolKind::Frontend)
+                || matches!(tool.executor, ToolExecutor::Frontend)
+            {
+                return Err("Unsupported capability operation".into());
+            }
+            schemas.insert(tool.name.clone(), serde_json::json!([
+                tool.kind.as_str(), tool.description, tool.parameters, tool.strict, tool.parallel_ok
+            ]));
+            pending.try_register(tool)?;
+        }
+        if pending.len() != spec.operations.len()
+            || spec.operations.iter().any(|name| pending.get(name).is_none())
+        {
+            return Err("Capability operation mismatch".into());
+        }
+        // Object insertion order can differ between hosts (preserve_order).
+        // Executors and their captured secrets are deliberately excluded.
+        let mut contract = serde_json::json!([spec, release.instructions, schemas]);
+        contract.sort_all_objects();
+        let pin = CapabilityPin {
+            id: spec.id.to_owned(),
+            version: spec.version,
+            sha256: format!("{:x}", Sha256::digest(contract.to_string().as_bytes())),
+        };
+        if expected.is_some_and(|prior| prior != &pin) {
+            return Err("Capability binding changed".into());
+        }
+
+        self.registry.merge(pending)?;
+        if !self.prompt.is_empty() {
+            self.prompt.push('\n');
+        }
+        self.prompt.push_str(release.instructions);
+        self.pins.insert(pin.id.clone(), pin);
+        Ok(())
+    }
+
+    /// Consume both halves together at the runtime boundary.
+    pub fn into_parts(self) -> (String, ToolRegistry) {
+        (self.prompt, self.registry)
+    }
+}
+
+#[cfg(test)]
+mod tests;

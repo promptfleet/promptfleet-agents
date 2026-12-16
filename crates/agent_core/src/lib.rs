@@ -32,6 +32,7 @@
 //! ]);
 //! ```
 
+pub mod capability;
 mod message;
 mod task;
 

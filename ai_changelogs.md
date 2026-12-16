@@ -1,5 +1,11 @@
 # AI Changelogs
 
+## 2026-12-16 — Activate a versioned guide and its tools together
+
+- Hosts can inspect a capability descriptor, check the operation grant and activate the selected instructions and tool schemas in one step. A retry can supply the previous binding digest. Activation never invokes handlers.
+- Tool registries now list operations in name order and can narrow a selection while retaining execution gates.
+- All 351 selected core and SDK tests passed, including denial, collision, replay, gate preservation and a skill with no tools. The reduced native build and WASI check passed.
+
 ## 2026-12-15 — Select a specific tool on Responses
 
 - The OpenAI client now serializes a required function name at the top level of the Responses tool choice. Chat Completions and portable request serialization keep their nested function object.

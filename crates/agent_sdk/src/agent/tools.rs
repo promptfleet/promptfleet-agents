@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[cfg(feature = "llm-engine")]
@@ -155,7 +155,7 @@ impl std::fmt::Debug for ToolSpec {
 /// Minimal registry for LLM tools
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
-    tools: HashMap<String, ToolSpec>,
+    tools: BTreeMap<String, ToolSpec>,
     #[cfg(feature = "llm-engine")]
     gates: Vec<Arc<dyn ToolExecutionGate>>,
 }
@@ -173,7 +173,7 @@ impl std::fmt::Debug for ToolRegistry {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
-            tools: HashMap::new(),
+            tools: BTreeMap::new(),
             #[cfg(feature = "llm-engine")]
             gates: Vec::new(),
         }
@@ -205,6 +205,16 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.get(name)
+    }
+
+    /// Stable operation order for schemas, grants and retries.
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.tools.keys().map(String::as_str)
+    }
+
+    /// Narrow a registry without rebuilding it or losing execution gates.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.tools.retain(|name, _| keep(name));
     }
 
     pub fn list(&self) -> Vec<&ToolSpec> {

@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 [dependencies]
 # Protocol-agnostic agent domain types
 agent_core = { workspace = true }
+sha2 = { version = "0.10", optional = true }
 
 # Core A2A protocol - always included
 a2a_protocol_core = { workspace = true, features = ["core", "timestamps", "streaming"] }
@@ -109,7 +110,7 @@ wasm-optimized = ["a2a_protocol_core/wasm-optimized"]
 file-handling = ["a2a_protocol_core/file-handling"]
 
 # LLM: Tools-first orchestrator (unified path)
-llm-engine = ["llm_client", "agent-core", "dep:llm_tools"]
+llm-engine = ["llm_client", "agent-core", "dep:llm_tools", "dep:sha2"]
 
 # LLM context window management (token budgeting, history strategies)
 context-window = ["llm-engine", "dep:llm_context_core"]

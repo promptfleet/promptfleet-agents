@@ -18,6 +18,8 @@
 //! - **Extensibility**: Easy to add new features without affecting other areas
 
 // Declare submodules
+#[cfg(feature = "llm-engine")]
+pub mod capability;
 pub mod config;
 pub mod core;
 pub mod message;

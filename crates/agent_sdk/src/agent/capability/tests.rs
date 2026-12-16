@@ -7,6 +7,7 @@ const EDIT: Release<'static> = Release {
         id: "document.edit", version: 1, description: "Edit one selected document.",
         operations: &["read_block", "edit_block"],
     },
+    references: &[],
     instructions: "Read the selected block before proposing an edit.",
 };
 
@@ -147,6 +148,7 @@ fn test_skill_only_release_grants_no_tools_and_cannot_rebind_its_identity() {
             description: "Summarize supplied notes.",
             operations: &[],
         },
+        references: &[],
         instructions: "Use the supplied text only.",
     };
     let mut run = base();
@@ -163,4 +165,24 @@ fn test_skill_only_release_grants_no_tools_and_cannot_rebind_its_identity() {
     assert!(merged.merge(other).is_err());
     assert!(merged.get("side_effect").is_none());
     assert!(registry.is_empty());
+}
+
+#[test]
+fn test_optional_material_follows_exact_active_release_and_never_auto_loads() {
+    let release = Release { references: &[("examples", "A reviewed example.")], ..EDIT };
+    let bind = |host: &mut Activation, release: Release<'_>, pin: Option<&CapabilityPin>| {
+        host.activate(release, EDIT.spec.operations, vec![tool("read_block"), tool("edit_block")], pin)
+    };
+    let mut run = base();
+    bind(&mut run, release, None).unwrap();
+    let pin = run.pin(EDIT.spec.id).unwrap().clone();
+    assert_eq!(run.reference(&pin, "examples"), Some("A reviewed example."));
+    assert_eq!(run.reference(&pin, "../examples"), None);
+    assert_eq!(run.reference(&CapabilityPin { version: 2, ..pin.clone() }, "examples"), None);
+    assert_eq!(run.into_parts().1.guides().collect::<Vec<_>>(), [EDIT.instructions]);
+    let mut next = base();
+    assert!(bind(&mut next, EDIT, Some(&pin)).is_err());
+    assert!(bind(&mut next, Release { references: &[("k", "one"), ("k", "two")], ..EDIT }, None).is_err());
+    assert!(bind(&mut next, Release { references: &[("a/b", "one")], ..EDIT }, None).is_err());
+    assert!(next.reference(&pin, "examples").is_none());
 }

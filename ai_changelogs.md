@@ -1,5 +1,11 @@
 # AI Changelogs
 
+## 2026-12-16 — Scope operation names and resolve capability guides
+
+- Hosts can build a compact ordered catalog from effective access decisions and select only callable releases. Assignment pins cover required guidance, optional keyed references and complete schemas. Hosts can resolve an optional reference only against the exact active pin.
+- Scoped model aliases retain the original server and operation for dispatch. Changed or truncated names include a stable digest. Duplicate servers and colliding tools fail before registration, including collisions with an existing registry.
+- Core and SDK library tests passed 16 and 284 cases respectively with the LLM engine and MCP client enabled. The same features passed the WASI Preview 1 check.
+
 ## 2026-12-16 — Resolve capability access and preserve productive turns
 
 - Hosts use one decision for an application feature, an assigned deployment operation or a published Teammate operation. Account restrictions, personal opt-outs, consent and connection readiness still apply.

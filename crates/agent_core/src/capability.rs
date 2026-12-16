@@ -64,6 +64,53 @@ pub enum Decision {
     Reconfirm,
 }
 
+/// A short discovery key selects one release within the current catalog.
+/// A listing can explain a missing grant, but cannot confer it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry<'a> {
+    pub key: &'a str,
+    pub spec: CapabilitySpec<'a>,
+    pub decision: Decision,
+}
+
+/// Validated metadata shared by automatic discovery and explicit loading.
+/// Keep credentials, executor state and implementation-specific tools outside.
+#[derive(Debug)]
+pub struct Catalog<'a>(std::collections::BTreeMap<&'a str, Entry<'a>>);
+
+impl<'a> Catalog<'a> {
+    /// Build atomically. No first-wins or last-wins behavior for collisions.
+    pub fn new(entries: impl IntoIterator<Item = Entry<'a>>) -> Result<Self, &'static str> {
+        let mut index = std::collections::BTreeMap::new();
+        let mut releases = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        for entry in entries {
+            let spec = entry.spec;
+            if !crate::naming::is_portable_tool_name(entry.key) || spec.id.trim().is_empty()
+                || spec.version == 0 || spec.description.trim().is_empty()
+                || !releases.insert(spec.id) || index.insert(entry.key, entry).is_some()
+                || spec.operations.iter().any(|op| {
+                    !crate::naming::is_scoped_tool_name(op) || !names.insert(*op)
+                })
+            {
+                return Err("Invalid or ambiguous catalog binding");
+            }
+        }
+        Ok(Self(index))
+    }
+
+    /// The caller can render this small, ordered index without loading any schemas.
+    pub fn entries(&self) -> impl Iterator<Item = &Entry<'a>> {
+        self.0.values()
+    }
+
+    /// Use a freshly resolved catalog at activation. A reviewed item can
+    /// become callable only after its owner confirms the required scope.
+    pub fn select(&self, key: &str) -> Option<CapabilitySpec<'a>> {
+        self.0.get(key).filter(|e| e.decision == Decision::OnRequest).map(|e| e.spec)
+    }
+}
+
 /// A local explanation, never a transferable permission. A host must resolve
 /// again against current grants before it executes the selected operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +149,27 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_catalog_cannot_load_unreviewed_or_ambiguous_names() {
+        let a = Entry {
+            key: "lookup", decision: Decision::Review,
+            spec: CapabilitySpec { id: "web.lookup", version: 1, description: "Public lookup.",
+                operations: &["pf__web__lookup"] },
+        };
+        let b = Entry { key: "summarize", decision: Decision::OnRequest,
+            spec: CapabilitySpec { id: "summary", description: "Summarize public facts.",
+                operations: &[], ..a.spec } };
+        let index = Catalog::new([b, a]).unwrap();
+        assert_eq!(index.entries().map(|e| e.key).collect::<Vec<_>>(), ["lookup", "summarize"]);
+        assert_eq!(index.select("lookup"), None);
+        assert_eq!(index.select("pf__web__lookup"), None);
+        assert_eq!(index.select("summarize"), Some(b.spec));
+        assert!(Catalog::new([a, Entry { key: a.key, ..b }]).is_err());
+        assert!(Catalog::new([a, Entry { spec: CapabilitySpec { id: "other", ..a.spec }, ..b }]).is_err());
+        assert!(Catalog::new([Entry { key: "bad.key", ..a }]).is_err());
+        assert!(Catalog::new([Entry { spec: CapabilitySpec { operations: &["lookup"], ..a.spec }, ..a }]).is_err());
+    }
 
     #[test]
     fn test_application_respects_opt_out_and_separate_operation_grants() {

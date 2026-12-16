@@ -2,7 +2,7 @@
 //! metadata-only. Activation binds reviewed instructions to the exact tools
 //! supplied by the owning host, without calling a skill or a tool handler.
 use super::tools::{ToolExecutor, ToolKind, ToolRegistry, ToolSpec};
-pub use agent_core::capability::{Access, CapabilityPin, CapabilitySpec, Decision, Offer, Readiness};
+pub use agent_core::capability::{Access, CapabilityPin, CapabilitySpec, Catalog, Decision, Entry, Offer, Readiness};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 pub struct Release<'a> {
     pub spec: CapabilitySpec<'a>,
     pub instructions: &'a str,
+    /// Optional reviewed material, addressed by release-local keys only.
+    pub references: &'a [(&'a str, &'a str)],
 }
 
 /// Only the registry owns an activated guide. Its lifetime follows the
@@ -20,6 +22,7 @@ pub(super) struct Binding {
     pub pin: CapabilityPin,
     pub operations: Vec<String>,
     pub instructions: String,
+    references: BTreeMap<String, String>,
 }
 
 /// One invocation context. Construct a fresh one on a handoff, even when
@@ -71,12 +74,21 @@ impl Activation {
             return Err("Capability outside the current grant".into());
         }
 
+        let mut references = BTreeMap::new();
+        for &(key, text) in release.references {
+            if !agent_core::naming::is_portable_tool_name(key) || key.contains("__")
+                || text.trim().is_empty() || references.insert(key.to_owned(), text.to_owned()).is_some()
+            {
+                return Err("Invalid release reference".into());
+            }
+        }
+
         // Match by name, never by position. The guide cannot claim a tool
         // supplied by another release or smuggle an unrelated extra tool.
         let mut pending = ToolRegistry::new();
         let mut schemas = BTreeMap::new();
         for tool in tools {
-            if tool.name.trim().is_empty() || !spec.operations.contains(&tool.name.as_str())
+            if !agent_core::naming::is_portable_tool_name(&tool.name) || !spec.operations.contains(&tool.name.as_str())
                 || !tool.parameters.is_object() || matches!(tool.kind, ToolKind::Skill | ToolKind::Frontend)
                 || matches!(tool.executor, ToolExecutor::Frontend)
             {
@@ -94,7 +106,7 @@ impl Activation {
         }
         // Object insertion order can differ between hosts (preserve_order).
         // Executors and their captured secrets are deliberately excluded.
-        let mut contract = serde_json::json!([spec, release.instructions, schemas]);
+        let mut contract = serde_json::json!([spec, release.instructions, references, schemas]);
         contract.sort_all_objects();
         let pin = CapabilityPin {
             id: spec.id.to_owned(),
@@ -108,9 +120,17 @@ impl Activation {
         pending.bindings.push(std::sync::Arc::new(Binding {
             pin,
             operations: schemas.into_keys().collect(),
+            references,
             instructions: release.instructions.to_owned(),
         }));
         self.registry.merge(pending)
+    }
+
+    /// Optional material never enters the prompt automatically. Resolve
+    /// only against the exact release still bound in this assignment.
+    pub fn reference(&self, pin: &CapabilityPin, key: &str) -> Option<&str> {
+        self.registry.bindings.iter().find(|b| &b.pin == pin)?
+            .references.get(key).map(String::as_str)
     }
 
     /// The base prompt stays separate. The engine includes active guides

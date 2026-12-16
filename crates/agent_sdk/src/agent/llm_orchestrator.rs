@@ -1261,6 +1261,7 @@ mod adapter_compat_tests {
             spec: CapabilitySpec {
                 id: "research", version: 1, description: "Find a source.", operations: &["lookup"],
             },
+            references: &[],
             instructions: "Use lookup for public facts.",
         };
         activation.activate(release, &["lookup"], vec![lookup], None).unwrap();

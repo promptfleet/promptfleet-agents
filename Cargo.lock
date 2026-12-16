@@ -2385,6 +2385,7 @@ dependencies = [
  "pf_test_harness",
  "protocol_transport_core",
  "redis",
+ "reqwest",
  "rmcp",
  "schemars 0.8.22",
  "serde",

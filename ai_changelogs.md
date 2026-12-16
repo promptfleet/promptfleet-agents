@@ -1,5 +1,10 @@
 # AI Changelogs
 
+## 2026-12-16 — Recover interrupted native MCP initialization
+
+- HTTP initialization retries transient connection errors and gateway failures within a 12-second budget. Authentication and protocol failures exit immediately. The retry loop covers the handshake only.
+- An interrupted first connection reproduced the missing tools before the fix. Loopback tests now cover recovery, one attempt on denial and the existing session recovery path. The combined core, SDK and client run passed 502 tests with six opt-in cases skipped. Reduced native and WASI checks passed.
+
 ## 2026-12-16 — Scope capability guides to each model request
 
 - The registry carries each guide with its operations. Withdrawing one required operation withdraws the release. A smaller request for a checkpoint receives the previous answer and the base policy without the earlier capability guide.

@@ -72,6 +72,8 @@ async-stream = { version = "0.3", optional = true }
 tokio-stream = { version = "0.1", features = ["sync"], optional = true }
 futures-util = { version = "0.3", optional = true }
 # MCP client — full spec: stdio + streamable HTTP (native only)
+# Match rmcp's HTTP transport to inspect typed initialization failures.
+reqwest = { version = "0.12", default-features = false, optional = true }
 rmcp = { version = "0.14", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"], optional = true }
 # Redis/Valkey client for shared task storage (native only)
 redis = { version = "0.28", optional = true }
@@ -122,7 +124,7 @@ a2a-tools = ["agent-core", "a2a_http_client", "dep:spin-sdk"]
 # - Native: rmcp (stdio + streamable HTTP)
 # - WASM: mcp_protocol (Streamable HTTP via spin-sdk)
 # Platform-conditional deps are silently ignored on the wrong target.
-mcp-client = ["agent-core", "dep:rmcp", "dep:mcp_protocol"]
+mcp-client = ["agent-core", "dep:rmcp", "dep:reqwest", "dep:mcp_protocol"]
 
 # Live E2E tests against real MCP servers (never in default/CI).
 # Run: TAVILY_API_KEY=... cargo test -p agent_sdk --features mcp-e2e --test mcp_e2e -- --ignored

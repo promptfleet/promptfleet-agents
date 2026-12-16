@@ -462,6 +462,21 @@ impl NativeMcpBackend {
         })
     }
 
+    fn transient_http_init(error: &rmcp::service::ClientInitializeError) -> bool {
+        use rmcp::transport::streamable_http_client::StreamableHttpError;
+
+        let rmcp::service::ClientInitializeError::TransportError { error, .. } = error else {
+            return false;
+        };
+        match error.error.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+            Some(StreamableHttpError::Client(http)) => match http.status() {
+                Some(status) => matches!(status.as_u16(), 502..=504),
+                None => http.is_connect() || http.is_request() || http.is_timeout(),
+            },
+            _ => false,
+        }
+    }
+
     async fn connect_http_service(
         server_id: &str,
         url: &str,
@@ -475,14 +490,27 @@ impl NativeMcpBackend {
         if let Some(token) = auth_token {
             config = config.auth_header(token);
         }
-        let transport = StreamableHttpClientTransport::from_config(config);
-
-        let service: rmcp::service::RunningService<rmcp::RoleClient, ()> =
-            ().serve(transport).await.map_err(|e| {
-                McpToolError::ConnectionError(format!("{}: http init failed: {}", server_id, e))
-            })?;
-
-        Ok(service)
+        // A proxy can accept a socket before it can route the initialize request.
+        // Bound the whole handshake, including backoff. Tool calls stay outside this loop.
+        let mut delays = [250, 500, 1000, 2000, 4000].into_iter();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let transport = StreamableHttpClientTransport::from_config(config.clone());
+                let error = match ().serve(transport).await {
+                    Ok(service) => return Ok(service),
+                    Err(error) => error,
+                };
+                let Some(ms) = delays.next().filter(|_| Self::transient_http_init(&error)) else {
+                    return Err(McpToolError::ConnectionError(format!(
+                        "{server_id}: http init failed: {error}"
+                    )));
+                };
+                log::debug!("MCP server '{server_id}' handshake interrupted, retrying in {ms}ms");
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        })
+        .await
+        .map_err(|_| McpToolError::ConnectionError(format!("{server_id}: http init timed out")))?
     }
 }
 
@@ -647,10 +675,7 @@ mod tests {
         next.run(request).await
     }
 
-    #[tokio::test]
-    async fn http_backend_reconnects_after_session_header_loss() {
-        let session_posts_seen = Arc::new(AtomicUsize::new(0));
-        let session_posts_seen_for_layer = session_posts_seen.clone();
+    fn http_server() -> Router {
         let service = rmcp::transport::StreamableHttpService::new(
             || Ok(TestServer::new()),
             rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()
@@ -658,33 +683,69 @@ mod tests {
             Default::default(),
         );
 
-        let app = Router::new()
-            .nest_service("/mcp", service)
-            .layer(middleware::from_fn(move |request, next| {
-                drop_first_tool_request_session_header(
-                    request,
-                    next,
-                    session_posts_seen_for_layer.clone(),
-                )
-            }));
+        Router::new().nest_service("/mcp", service)
+    }
 
+    fn server_config(listener: &TcpListener) -> McpServersConfig {
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        McpServersConfig::from_json(&serde_json::json!({
+            "mcp_servers": { "platform": { "url": url } }
+        }).to_string()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_http_startup_dropped_initialize_recovers_the_configured_tools() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let config = server_config(&listener);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.readable().await.unwrap();
+            drop(socket);
+            axum::serve(listener, http_server()).await.unwrap();
+        });
+
+        let backend = NativeMcpBackend::connect(&config).await.unwrap();
+        assert!(!backend.list_tools("platform").await.unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_http_startup_forbidden_does_not_retry_or_expose_tools() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = server_config(&listener);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route("/mcp", axum::routing::post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::FORBIDDEN }
+        }));
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let config = McpServersConfig::from_json(&format!(
-            r#"{{
-                "mcp_servers": {{
-                    "platform": {{
-                        "url": "http://{}/mcp"
-                    }}
-                }}
-            }}"#,
-            addr
-        ))
-        .unwrap();
+        let backend = NativeMcpBackend::connect(&config).await.unwrap();
+        assert!(backend.server_ids().is_empty());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_backend_reconnects_after_session_header_loss() {
+        let session_posts_seen = Arc::new(AtomicUsize::new(0));
+        let session_posts_seen_for_layer = session_posts_seen.clone();
+        let app = http_server().layer(middleware::from_fn(move |request, next| {
+            drop_first_tool_request_session_header(
+                request,
+                next,
+                session_posts_seen_for_layer.clone(),
+            )
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = server_config(&listener);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
 
         let backend = NativeMcpBackend::connect(&config).await.unwrap();
 
